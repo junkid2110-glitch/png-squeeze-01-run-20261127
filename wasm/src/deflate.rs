@@ -146,6 +146,7 @@ pub static mut KICKS: u32 = 0;
 pub static mut BASINS: u32 = 1;
 pub static mut SPLIT_DP: u32 = 0;
 pub static mut NO_FIXED: u32 = 0;
+pub static mut SPLIT_GRAN: u32 = 1;
 pub static mut ZERO_PEN10: u32 = 10;
 pub static mut EXACT_TAIL: u32 = 0;
 
@@ -899,7 +900,7 @@ pub fn deflate_blocks(d: &[u8], p: &Params) -> Vec<Vec<Sym>> {
         if saved >= 1000 {
             unsafe { SPLIT_DP = saved % 1000 };
         }
-        let c = split(&syms, p.row, n);
+        let c = split(&syms, (p.row / unsafe { SPLIT_GRAN } as usize).max(64), n);
         unsafe { SPLIT_DP = saved };
         c
     };
@@ -1049,7 +1050,7 @@ pub fn deflate_blocks(d: &[u8], p: &Params) -> Vec<Vec<Sym>> {
             if mode >= 1000 {
                 unsafe { SPLIT_DP = if round % 2 == 0 { 0 } else { mode % 1000 } };
             }
-            cuts = split(&syms, p.row, n);
+            cuts = split(&syms, (p.row / unsafe { SPLIT_GRAN } as usize).max(64), n);
             unsafe { SPLIT_DP = saved };
         }
     }

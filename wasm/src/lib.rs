@@ -45,7 +45,10 @@ static mut PARAMS: [u32; 24] = [
     0,   // 17: second final only for images lighter than this many kB of estimate
     2,   // 18: extra plan sources
     1,   // 19: extra palette orders
-    0, 0, 0, 0,
+    0,   // 20: palette forms for grey images too
+    16,  // 21: row-cost chain depth
+    0,   // 22: exact-Up plans
+    0,
 ];
 
 /// The heaviest form's estimate of the image being compressed (bytes).
@@ -233,7 +236,7 @@ fn plans(forms: &[png::Form], wu: usize, hu: usize, effort: u32) -> Vec<Plan> {
     let mut est = est::Est::new();
     let mut out: Vec<Plan> = Vec::new();
     let strip = 16;
-    let depth = 8 + 8 * effort.min(4);
+    let depth = param(21);
     for (fi, f) in forms.iter().enumerate() {
         let stride = wu * f.bpp + 1;
         let extra = [f.bpp, stride];
@@ -299,6 +302,21 @@ fn plans(forms: &[png::Form], wu: usize, hu: usize, effort: u32) -> Vec<Plan> {
             }
             for lam in [150.0f64, 500.0, 1500.0, 5000.0] {
                 extra_plans.push(filter::viterbi(&per2, hu, lam));
+            }
+        }
+        if param(22) & 2 != 0 {
+            for sw in [0.0, 50.0, 200.0, 800.0] {
+                extra_plans.push(filter::brute_x(&f.samples, wu, hu, f.bpp, 16, sw, true));
+            }
+        }
+        if param(22) & 1 != 0 {
+            // exact-Up: rows equal to the row above take Up (a row of zeros), the others keep a base plan's filter
+            let rowb = wu * f.bpp;
+            let same: Vec<bool> = (0..hu).map(|y| y > 0 && f.samples[y * rowb..(y + 1) * rowb] == f.samples[(y - 1) * rowb..y * rowb]).collect();
+            let bases: Vec<Vec<u8>> = vec![vec![0u8; hu], filter::viterbi(&per, hu, 500.0), filter::viterbi(&per, hu, 1500.0)];
+            for base in bases {
+                let plan: Vec<u8> = (0..hu).map(|y| if same[y] { 2 } else { base[y] }).collect();
+                extra_plans.push(plan);
             }
         }
         if param(18) & 8 != 0 {
@@ -387,6 +405,36 @@ pub extern "C" fn compress(ptr: *const u8, w: u32, h: u32, effort: u32) -> u32 {
         deflate::NO_FIXED = param(14);
         deflate::EXACT_TAIL = param(16);
     }
+    if effort == 150 {
+        // experiment: recombine the top two plans of one form by their rows' exact costs
+        let a = &ranked[0];
+        if let Some(b) = ranked.iter().skip(1).find(|p| p.form == a.form) {
+            let f = &forms[a.form];
+            let stride = wu * f.bpp + 1;
+            let fin = Params {
+                mf: MfParams { depth: if f.bpp == 1 { param(0) } else { param(1) }, extra: alt_dists(f.bpp, stride, 0), deep: param(2) as usize, deep_insert: true, alt_codes: false },
+                global_iters: 1,
+                block_iters: param(3),
+                row: stride,
+                rounds: if heavy { 1 } else { param(5) },
+            };
+            let ra = filter::apply(&f.samples, wu, hu, f.bpp, &a.plan);
+            let ba = deflate::deflate_blocks(&ra, &fin);
+            let rows_a = deflate::row_bits(&ba, stride, hu);
+            let rb = filter::apply(&f.samples, wu, hu, f.bpp, &b.plan);
+            let bb = deflate::deflate_blocks(&rb, &fin);
+            let rows_b = deflate::row_bits(&bb, stride, hu);
+            dbg(70, deflate::write(&ba).len() as u32, deflate::write(&bb).len() as u32);
+            for (k, lam) in [0.0f64, 300.0, 1500.0, 6000.0].iter().enumerate() {
+                let choice = filter::viterbi(&[rows_a.clone(), rows_b.clone()], hu, *lam);
+                let plan: Vec<u8> = (0..hu).map(|y| if choice[y] == 0 { a.plan[y] } else { b.plan[y] }).collect();
+                let rc = filter::apply(&f.samples, wu, hu, f.bpp, &plan);
+                let dc = deflate::deflate(&rc, &fin);
+                let sw = (1..hu).filter(|&y| choice[y] != choice[y - 1]).count();
+                dbg(71 + k as u32, sw as u32, dc.len() as u32);
+            }
+        }
+    }
     for c in ranked.iter().take(finals) {
         let f = &forms[c.form];
         let raw = filter::apply(&f.samples, wu, hu, f.bpp, &c.plan);
@@ -417,7 +465,7 @@ pub extern "C" fn compress(ptr: *const u8, w: u32, h: u32, effort: u32) -> u32 {
 /// Test hook: raw deflate of a buffer with explicit settings (for local checks only).
 #[no_mangle]
 pub extern "C" fn deflate_raw(ptr: *const u8, n: u32, depth: u32, giters: u32, biters: u32, rounds: u32, stride: u32, bpp: u32, deep: u32) -> u32 {
-    unsafe { deflate::PATIENCE = giters / 10 % 10; deflate::KICKS = giters / 100 % 10; deflate::BASINS = 1 + giters / 1000 % 10; deflate::SPLIT_DP = giters / 10000 % 10000; deflate::ZERO_PEN10 = 10 + bpp / 100; deflate::EXACT_TAIL = giters / 100000000; }
+    unsafe { deflate::PATIENCE = giters / 10 % 10; deflate::KICKS = giters / 100 % 10; deflate::BASINS = 1 + giters / 1000 % 10; deflate::SPLIT_DP = giters / 10000 % 10000; deflate::ZERO_PEN10 = 10 + bpp / 100 % 100; deflate::EXACT_TAIL = giters / 100000000; deflate::SPLIT_GRAN = 1 + bpp / 10000; }
     let giters = giters % 10;
     let d = unsafe { std::slice::from_raw_parts(ptr, n as usize) };
     let bpp = bpp % 100;
