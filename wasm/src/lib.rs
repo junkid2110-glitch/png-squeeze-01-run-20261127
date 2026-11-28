@@ -24,7 +24,7 @@ pub(crate) fn dbg(tag: u32, a: u32, b: u32) {
 static mut RESULT: Vec<u8> = Vec::new();
 
 /// Tunables (defaults used by the entry; the local bench may override them with set_param).
-static mut PARAMS: [u32; 24] = [
+static mut PARAMS: [u32; 32] = [
     512, // 0: tree depth, 1 byte per pixel
     512, // 1: tree depth, more bytes per pixel
     280, // 2: deep-run threshold
@@ -35,7 +35,7 @@ static mut PARAMS: [u32; 24] = [
     0,   // 7: extra 2D distance set
     0,   // 8: kicks
     1,   // 9: hysteresis brute plans
-    1,   // 10: basins
+    2,   // 10: basins
     0,   // 11: split mode
     128, // 12: ranking estimate chain depth
     720, // 13: ranking estimate strip rows (720 = one code for the image)
@@ -49,6 +49,9 @@ static mut PARAMS: [u32; 24] = [
     16,  // 21: row-cost chain depth
     0,   // 22: exact-Up plans
     1,   // 23: run-friendly Huffman lengths
+    40,  // 24: more basins only below this many kB of estimate
+    0,   // 25: rounds for those light images
+    0, 0, 0, 0, 0, 0,
 ];
 
 /// The heaviest form's estimate of the image being compressed (bytes).
@@ -400,7 +403,7 @@ pub extern "C" fn compress(ptr: *const u8, w: u32, h: u32, effort: u32) -> u32 {
     unsafe {
         deflate::PATIENCE = param(4);
         deflate::KICKS = param(8);
-        deflate::BASINS = if heavy { 1 } else { param(10).max(1) };
+        deflate::BASINS = if unsafe { HEAVY } < param(24) as f64 * 1000.0 { param(10).max(1) } else { 1 };
         deflate::SPLIT_DP = param(11);
         deflate::NO_FIXED = param(14);
         deflate::EXACT_TAIL = param(16);
@@ -445,7 +448,7 @@ pub extern "C" fn compress(ptr: *const u8, w: u32, h: u32, effort: u32) -> u32 {
             global_iters: 1,
             block_iters: param(3),
             row: stride,
-            rounds: if heavy { 1 } else { param(5) },
+            rounds: if heavy { 1 } else if unsafe { HEAVY } < param(24) as f64 * 1000.0 { param(25).max(param(5)) } else { param(5) },
         };
         let blocks = deflate::deflate_blocks(&raw, &fin);
         if effort == 7 {
