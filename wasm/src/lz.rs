@@ -128,7 +128,7 @@ fn bt(t: &mut Tree, d: &[u8], pos: usize, limit: usize, depth: u32, out: Option<
 pub struct MfParams {
     pub depth: u32,
     /// Extra distances tried at every position (0 = unused): the left pixel and the row above, for instance.
-    pub extra: [usize; 3],
+    pub extra: [usize; 6],
     /// Positions whose run at distance 1 or an extra distance goes on for at least this many bytes are "deep": no
     /// tree search there, only the full-length matches at those distances (0 = off).
     pub deep: usize,
@@ -152,7 +152,7 @@ pub fn find(d: &[u8], start: usize, end: usize, p: &MfParams) -> Matches {
     let n = end - start;
     // Run lengths (capped) at the deep distances, from each position forward.
     let mut dd: Vec<usize> = vec![1];
-    for &e in p.extra.iter() {
+    for &e in p.extra[..2].iter() {
         if e != 0 && !dd.contains(&e) && e < WSIZE {
             dd.push(e);
         }

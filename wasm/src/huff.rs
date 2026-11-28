@@ -226,3 +226,108 @@ pub fn header(ll: &[u8], dl: &[u8]) -> Header {
 pub fn header_bits(ll: &[u8], dl: &[u8]) -> u64 {
     header(ll, dl).bits
 }
+
+/// Huffman code lengths by the classic two-queue method (sorted leaves, merged nodes in order); lengths over
+/// `maxbits` fall back to package-merge. Same result quality as `lengths` when no length exceeds the limit.
+pub fn lengths_fast(freqs: &[u32], maxbits: usize, out: &mut [u8]) {
+    let mut leaves: [(u32, u16); 320] = [(0, 0); 320];
+    let mut n = 0usize;
+    for (s, &f) in freqs.iter().enumerate() {
+        if f > 0 {
+            leaves[n] = (f, s as u16);
+            n += 1;
+        }
+    }
+    for o in out.iter_mut() {
+        *o = 0;
+    }
+    if n == 0 {
+        return;
+    }
+    if n <= 2 {
+        for l in &leaves[..n] {
+            out[l.1 as usize] = 1;
+        }
+        return;
+    }
+    let leaves = &mut leaves[..n];
+    leaves.sort_unstable();
+    // nodes: weight and parent index; leaves 0..n, internal n..2n-1
+    let mut w = [0u64; 640];
+    let mut parent = [0u16; 640];
+    for i in 0..n {
+        w[i] = leaves[i].0 as u64;
+    }
+    let (mut li, mut ni, mut next) = (0usize, n, n);
+    for _ in 0..n - 1 {
+        let mut pick = || {
+            if li < n && (ni >= next || w[li] <= w[ni]) {
+                li += 1;
+                li - 1
+            } else {
+                ni += 1;
+                ni - 1
+            }
+        };
+        let a = pick();
+        let b = pick();
+        w[next] = w[a] + w[b];
+        parent[a] = next as u16;
+        parent[b] = next as u16;
+        next += 1;
+    }
+    // depths: root is next-1
+    let mut depth = [0u8; 640];
+    let root = next - 1;
+    let mut over = false;
+    for i in (0..root).rev() {
+        depth[i] = depth[parent[i] as usize] + 1;
+        if i < n && depth[i] as usize > maxbits {
+            over = true;
+        }
+    }
+    if over {
+        lengths(freqs, maxbits, out);
+        return;
+    }
+    for i in 0..n {
+        out[leaves[i].1 as usize] = depth[i];
+    }
+}
+
+/// Header bits with every run-length code in use (one tokenisation, exact for it).
+pub fn header_bits_one(ll: &[u8], dl: &[u8]) -> u64 {
+    let mut hlit = 286;
+    while hlit > 257 && ll[hlit - 1] == 0 {
+        hlit -= 1;
+    }
+    let mut hdist = 30;
+    while hdist > 1 && dl[hdist - 1] == 0 {
+        hdist -= 1;
+    }
+    let mut all = [0u8; 316];
+    all[..hlit].copy_from_slice(&ll[..hlit]);
+    all[hlit..hlit + hdist].copy_from_slice(&dl[..hdist]);
+    let mut tokens = Vec::with_capacity(hlit + hdist);
+    rle_tokens(&all[..hlit + hdist], true, true, true, &mut tokens);
+    let mut freqs = [0u32; 19];
+    for &(s, _) in tokens.iter() {
+        freqs[s as usize] += 1;
+    }
+    let mut cl = [0u8; 19];
+    lengths_fast(&freqs, 7, &mut cl);
+    let mut hclen = 19;
+    while hclen > 4 && cl[CL_ORDER[hclen - 1]] == 0 {
+        hclen -= 1;
+    }
+    let mut bits: u64 = 14 + 3 * hclen as u64;
+    for &(s, _) in tokens.iter() {
+        bits += cl[s as usize] as u64 + match s {
+            16 => 2,
+            17 => 3,
+            18 => 7,
+            _ => 0,
+        };
+    }
+    bits
+}

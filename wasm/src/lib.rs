@@ -32,7 +32,14 @@ static mut PARAMS: [u32; 16] = [
     5,   // 4: patience
     2,   // 5: rounds
     0,   // 6: second final when the runner-up is within this many per mille (0 = never)
-    0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0,   // 7: extra 2D distance set
+    0,   // 8: kicks
+    1,   // 9: hysteresis brute plans
+    1,   // 10: basins
+    0,   // 11: split mode
+    128, // 12: ranking estimate chain depth
+    720, // 13: ranking estimate strip rows (720 = one code for the image)
+    0, 0,
 ];
 
 pub(crate) fn param(k: usize) -> u32 {
@@ -75,6 +82,23 @@ fn count_order(cols: &[(u32, u32)]) -> Vec<usize> {
     idx
 }
 
+/// The 2D distances tried at every position besides the tree's: the left pixel, the row above and (by `set`) the
+/// pixels up-left and up-right, two rows up and two pixels left.
+fn alt_dists(bpp: usize, stride: usize, set: u32) -> [usize; 6] {
+    let mut e = [bpp, stride, 0, 0, 0, 0];
+    if set & 1 != 0 {
+        e[2] = stride - bpp;
+        e[3] = stride + bpp;
+    }
+    if set & 2 != 0 {
+        e[4] = 2 * stride;
+    }
+    if set & 4 != 0 {
+        e[5] = 2 * bpp;
+    }
+    e
+}
+
 /// The colour forms an image can be written in losslessly.
 fn forms_of(rgba: &[u8]) -> Vec<png::Form> {
     let a = png::analyse(rgba);
@@ -113,12 +137,19 @@ fn plans(forms: &[png::Form], wu: usize, hu: usize, effort: u32) -> Vec<Plan> {
             let raw = filter::apply(&f.samples, wu, hu, f.bpp, &plan);
             est.parse(&raw, extra, depth);
             let mut rows = Vec::new();
-            let bits = est::price(&est.syms, stride, hu, strip, Some(&mut rows)) + chunks;
+            est::price(&est.syms, stride, hu, strip, Some(&mut rows));
+            est.parse(&raw, extra, param(12));
+            let bits = est::price(&est.syms, stride, hu, param(13) as usize, None) + chunks;
             dbg(2, (fi * 100 + t as usize) as u32, (bits / 8.0) as u32);
             per.push(rows);
             out.push(Plan { id: (fi * 100 + t as usize) as u32, form: fi, plan, bits });
         }
-        let mut extra_plans: Vec<Vec<u8>> = vec![filter::minsum(&f.samples, wu, hu, f.bpp), filter::brute(&f.samples, wu, hu, f.bpp, 16)];
+        let mut extra_plans: Vec<Vec<u8>> = vec![filter::minsum(&f.samples, wu, hu, f.bpp), filter::brute(&f.samples, wu, hu, f.bpp, 16, 0.0)];
+        if param(9) & 1 != 0 {
+            for sw in [50.0, 200.0, 800.0] {
+                extra_plans.push(filter::brute(&f.samples, wu, hu, f.bpp, 16, sw));
+            }
+        }
         for lam in [150.0f64, 500.0, 1500.0, 5000.0] {
             extra_plans.push(filter::viterbi(&per, hu, lam));
         }
@@ -127,14 +158,32 @@ fn plans(forms: &[png::Form], wu: usize, hu: usize, effort: u32) -> Vec<Plan> {
                 continue;
             }
             let raw = filter::apply(&f.samples, wu, hu, f.bpp, &plan);
-            est.parse(&raw, extra, depth);
-            let bits = est::price(&est.syms, stride, hu, strip, None) + chunks;
+            est.parse(&raw, extra, param(12));
+            let bits = est::price(&est.syms, stride, hu, param(13) as usize, None) + chunks;
             dbg(2, (fi * 100 + 10 + k) as u32, (bits / 8.0) as u32);
             out.push(Plan { id: (fi * 100 + 10 + k) as u32, form: fi, plan, bits });
         }
     }
+    if effort == 200 {
+        // estimator variants for every plan (analysis only)
+        for p in out.iter() {
+            let f = &forms[p.form];
+            let stride = wu * f.bpp + 1;
+            let raw = filter::apply(&f.samples, wu, hu, f.bpp, &p.plan);
+            let chunks = 8.0 * png::chunk_bytes(f) as f64;
+            let mut k = 0u32;
+            for dep in [8u32, 32, 128] {
+                est.parse(&raw, [f.bpp, stride], dep);
+                for strip in [16usize, 64, 720] {
+                    let b = est::price(&est.syms, stride, hu, strip, None) + chunks;
+                    dbg(50 + k, p.id, (b / 8.0) as u32);
+                    k += 1;
+                }
+            }
+        }
+    }
     out.sort_by(|a, b| a.bits.partial_cmp(&b.bits).unwrap());
-    if effort >= 3 {
+    if effort >= 3 && effort < 100 {
         // Refine the best plan strip by strip; keep it when the whole-stream estimate agrees.
         let top = &out[0];
         let f = &forms[top.form];
@@ -168,13 +217,18 @@ pub extern "C" fn compress(ptr: *const u8, w: u32, h: u32, effort: u32) -> u32 {
     } else {
         1
     };
-    unsafe { deflate::PATIENCE = param(4) };
+    unsafe {
+        deflate::PATIENCE = param(4);
+        deflate::KICKS = param(8);
+        deflate::BASINS = param(10).max(1);
+        deflate::SPLIT_DP = param(11);
+    }
     for c in ranked.iter().take(finals) {
         let f = &forms[c.form];
         let raw = filter::apply(&f.samples, wu, hu, f.bpp, &c.plan);
         let stride = wu * f.bpp + 1;
         let fin = Params {
-            mf: MfParams { depth: if f.bpp == 1 { param(0) } else { param(1) }, extra: [f.bpp, stride, 0], deep: param(2) as usize, deep_insert: true },
+            mf: MfParams { depth: if f.bpp == 1 { param(0) } else { param(1) }, extra: alt_dists(f.bpp, stride, param(7)), deep: param(2) as usize, deep_insert: true },
             global_iters: 1,
             block_iters: param(3),
             row: stride,
@@ -199,11 +253,11 @@ pub extern "C" fn compress(ptr: *const u8, w: u32, h: u32, effort: u32) -> u32 {
 /// Test hook: raw deflate of a buffer with explicit settings (for local checks only).
 #[no_mangle]
 pub extern "C" fn deflate_raw(ptr: *const u8, n: u32, depth: u32, giters: u32, biters: u32, rounds: u32, stride: u32, bpp: u32, deep: u32) -> u32 {
-    unsafe { deflate::PATIENCE = giters / 10; }
+    unsafe { deflate::PATIENCE = giters / 10 % 10; deflate::KICKS = giters / 100 % 10; deflate::BASINS = 1 + giters / 1000 % 10; deflate::SPLIT_DP = giters / 10000; }
     let giters = giters % 10;
     let d = unsafe { std::slice::from_raw_parts(ptr, n as usize) };
     let p = Params {
-        mf: MfParams { depth, extra: [bpp as usize, stride as usize, 0], deep: deep as usize, deep_insert: true },
+        mf: MfParams { depth, extra: alt_dists(bpp as usize, stride as usize, 0), deep: deep as usize, deep_insert: true },
         global_iters: giters,
         block_iters: biters,
         row: stride as usize,

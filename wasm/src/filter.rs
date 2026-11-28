@@ -90,7 +90,7 @@ pub fn minsum(samples: &[u8], w: usize, h: usize, bpp: usize) -> Vec<u8> {
 /// The plan with each row's filter chosen by an incremental compression estimate: each candidate row is parsed
 /// greedily against the rows already chosen (hash chains over a 32 KiB window) and priced by adaptive symbol
 /// statistics of what was chosen so far.
-pub fn brute(samples: &[u8], w: usize, h: usize, bpp: usize, depth: u32) -> Vec<u8> {
+pub fn brute(samples: &[u8], w: usize, h: usize, bpp: usize, depth: u32, switch: f64) -> Vec<u8> {
     let stride = w * bpp;
     let rowlen = stride + 1;
     let total = h * rowlen;
@@ -107,7 +107,7 @@ pub fn brute(samples: &[u8], w: usize, h: usize, bpp: usize, depth: u32) -> Vec<
         for t in 0..5usize {
             cand[t][0] = t as u8;
             filter_row(t as u8, cur, prev, bpp, &mut cand[t][1..]);
-            let c = est.eval(&cand[t], false);
+            let c = est.eval(&cand[t], false) + if y > 0 && t as u8 != plan[y - 1] { switch } else { 0.0 };
             if c < best {
                 best = c;
                 bt = t;

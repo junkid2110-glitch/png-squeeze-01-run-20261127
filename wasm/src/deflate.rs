@@ -118,7 +118,13 @@ pub fn counts(syms: &[Sym]) -> ([u32; 286], [u32; 30]) {
 }
 
 pub static mut RELAX: u64 = 0;
+pub static mut HDR_BITS: u64 = 0;
+pub static mut PASSES: u64 = 0;
+pub static mut POS: u64 = 0;
 pub static mut PATIENCE: u32 = 5;
+pub static mut KICKS: u32 = 0;
+pub static mut BASINS: u32 = 1;
+pub static mut SPLIT_DP: u32 = 0;
 
 /// Relax a run of lengths at one distance: cost[j] = min(cost[j], dc + lens[j]), back[j] = base + (j << 16) where
 /// it improves. Written without branches so it vectorises.
@@ -137,6 +143,10 @@ fn relax(cost: &mut [f32], back: &mut [u32], lens: &[f32], dc: f32, base: u32) {
 /// Shortest path over data[s..e) under `model`, matches from `m` (whose position 0 is `mstart`).
 pub fn parse(d: &[u8], m: &Matches, mstart: usize, s: usize, e: usize, model: &Model, cost: &mut Vec<f32>, back: &mut Vec<u32>, out: &mut Vec<Sym>) {
     let n = e - s;
+    unsafe {
+        PASSES += 1;
+        POS += n as u64;
+    }
     cost.clear();
     cost.resize(n + 1, f32::INFINITY);
     back.clear();
@@ -315,6 +325,7 @@ pub fn write_block(w: &mut BitWriter, syms: &[Sym], last: bool) {
         dl[0] = 1;
     }
     let hdr = huff::header(&lll, &dl);
+    unsafe { HDR_BITS += hdr.bits; }
     let mut dyn_bits = 3 + hdr.bits;
     for s in 0..286 {
         dyn_bits += ll[s] as u64 * lll[s] as u64;
@@ -488,6 +499,222 @@ fn split_rec(pf: &Prefix, a: usize, b: usize, whole: u64, cuts: &mut Vec<usize>,
     }
 }
 
+/// A block's bits from the counts between two prefix points: fast Huffman lengths, one header tokenisation.
+fn range_bits_fast(pf: &Prefix, a: usize, b: usize) -> u64 {
+    let mut ll = [0u32; 286];
+    let mut dc = [0u32; 30];
+    for s in 0..286 {
+        ll[s] = pf.ll[b][s] - pf.ll[a][s];
+    }
+    for s in 0..30 {
+        dc[s] = pf.dc[b][s] - pf.dc[a][s];
+    }
+    ll[256] += 1;
+    let mut lll = [0u8; 286];
+    let mut dl = [0u8; 30];
+    huff::lengths_fast(&ll, 15, &mut lll);
+    huff::lengths_fast(&dc, 15, &mut dl);
+    let mut bits = 3 + huff::header_bits_one(&lll, &dl);
+    for s in 0..286 {
+        bits += ll[s] as u64 * lll[s] as u64;
+        if s >= 257 {
+            bits += ll[s] as u64 * T.len_ebits[s - 257] as u64;
+        }
+    }
+    for c in 0..30 {
+        bits += dc[c] as u64 * (dl[c] as u64 + T.dist_ebits[c] as u64);
+    }
+    bits
+}
+
+/// Block boundaries by dynamic programming over every candidate with fast exact-ish costs, blocks of at most
+/// `span` candidates, then each cut moved locally by exact costs.
+fn split_dp_fast(pf: &Prefix, k: usize, span: usize) -> Vec<usize> {
+    let mut best = vec![u64::MAX; k + 1];
+    let mut from = vec![0usize; k + 1];
+    best[0] = 0;
+    for j in 1..=k {
+        let i0 = j.saturating_sub(span);
+        for i in i0..j {
+            if best[i] == u64::MAX {
+                continue;
+            }
+            let c = best[i] + range_bits_fast(pf, i, j);
+            if c < best[j] {
+                best[j] = c;
+                from[j] = i;
+            }
+        }
+    }
+    let mut cuts = Vec::new();
+    let mut j = k;
+    while j > 0 {
+        cuts.push(j);
+        j = from[j];
+    }
+    cuts.push(0);
+    cuts.reverse();
+    let mut t = 1;
+    while t + 1 < cuts.len() {
+        let (a, b) = (cuts[t - 1], cuts[t + 1]);
+        let merged = range_bits(pf, a, b);
+        let mut bc = cuts[t];
+        let mut bv = range_bits(pf, a, bc) + range_bits(pf, bc, b);
+        let lo = cuts[t].saturating_sub(2).max(a + 1);
+        let hi = (cuts[t] + 2).min(b - 1);
+        for c in lo..=hi {
+            let v = range_bits(pf, a, c) + range_bits(pf, c, b);
+            if v < bv {
+                bv = v;
+                bc = c;
+            }
+        }
+        if merged <= bv {
+            cuts.remove(t);
+            continue;
+        }
+        cuts[t] = bc;
+        t += 1;
+    }
+    cuts
+}
+
+/// An estimate of a block's bits from its symbol counts: entropy plus extra bits plus a header guess.
+fn range_est(pf: &Prefix, a: usize, b: usize, flog: &[f32]) -> f32 {
+    let mut bits = 0f32;
+    let mut nl = 1u32; // end of block
+    let mut used = 1u32;
+    let mut sl = 0f32;
+    for s in 0..286 {
+        let f = pf.ll[b][s] - pf.ll[a][s];
+        if f > 0 {
+            nl += f;
+            used += 1;
+            sl += if (f as usize) < flog.len() { flog[f as usize] } else { f as f32 * (f as f32).log2() };
+            if s >= 257 {
+                bits += (f * T.len_ebits[s - 257] as u32) as f32;
+            }
+        }
+    }
+    bits += nl as f32 * (nl as f32).log2() - sl;
+    let mut nd = 0u32;
+    let mut sd = 0f32;
+    for c in 0..30 {
+        let f = pf.dc[b][c] - pf.dc[a][c];
+        if f > 0 {
+            nd += f;
+            used += 1;
+            sd += if (f as usize) < flog.len() { flog[f as usize] } else { f as f32 * (f as f32).log2() };
+            bits += (f * T.dist_ebits[c] as u32) as f32;
+        }
+    }
+    if nd > 0 {
+        bits += nd as f32 * (nd as f32).log2() - sd;
+    }
+    bits + 40.0 + 4.0 * used as f32
+}
+
+/// Block boundaries chosen by dynamic programming over every candidate (estimated costs), then each cut moved
+/// locally by exact costs.
+fn split_dp_est(pf: &Prefix, k: usize) -> Vec<usize> {
+    let mut flog = vec![0f32; 65536];
+    for f in 1..65536usize {
+        flog[f] = f as f32 * (f as f32).log2();
+    }
+    let mut best = vec![f32::INFINITY; k + 1];
+    let mut from = vec![0usize; k + 1];
+    best[0] = 0.0;
+    for j in 1..=k {
+        for i in 0..j {
+            let c = best[i] + range_est(pf, i, j, &flog);
+            if c < best[j] {
+                best[j] = c;
+                from[j] = i;
+            }
+        }
+    }
+    let mut cuts = Vec::new();
+    let mut j = k;
+    while j > 0 {
+        cuts.push(j);
+        j = from[j];
+    }
+    cuts.push(0);
+    cuts.reverse();
+    // exact local moves, and merges that pay
+    let mut t = 1;
+    while t + 1 < cuts.len() {
+        let (a, b) = (cuts[t - 1], cuts[t + 1]);
+        let merged = range_bits(pf, a, b);
+        let mut bc = cuts[t];
+        let mut bv = range_bits(pf, a, bc) + range_bits(pf, bc, b);
+        let lo = cuts[t].saturating_sub(3).max(a + 1);
+        let hi = (cuts[t] + 3).min(b - 1);
+        for c in lo..=hi {
+            let v = range_bits(pf, a, c) + range_bits(pf, c, b);
+            if v < bv {
+                bv = v;
+                bc = c;
+            }
+        }
+        if merged <= bv {
+            cuts.remove(t);
+            continue;
+        }
+        cuts[t] = bc;
+        t += 1;
+    }
+    cuts
+}
+
+/// Block boundaries chosen by dynamic programming over candidate points every `g` rows (exact block costs).
+fn split_dp(pf: &Prefix, pos: &[usize], g: usize) -> Vec<usize> {
+    let k = pos.len() - 1; // candidates 0..=k (k = end)
+    let mut cands: Vec<usize> = (0..k).step_by(g.max(1)).collect();
+    cands.push(k);
+    let m = cands.len();
+    let mut best = vec![u64::MAX; m];
+    let mut from = vec![0usize; m];
+    best[0] = 0;
+    for j in 1..m {
+        for i in 0..j {
+            if best[i] == u64::MAX {
+                continue;
+            }
+            let c = best[i] + range_bits(pf, cands[i], cands[j]);
+            if c < best[j] {
+                best[j] = c;
+                from[j] = i;
+            }
+        }
+    }
+    let mut cuts = Vec::new();
+    let mut j = m - 1;
+    while j > 0 {
+        cuts.push(cands[j]);
+        j = from[j];
+    }
+    cuts.push(0);
+    cuts.reverse();
+    // local refinement of each inner cut, one candidate step at a time
+    for t in 1..cuts.len() - 1 {
+        let (a, b) = (cuts[t - 1], cuts[t + 1]);
+        let mut bc = cuts[t];
+        let mut bv = range_bits(pf, a, bc) + range_bits(pf, bc, b);
+        let lo = cuts[t].saturating_sub(g).max(a + 1);
+        let hi = (cuts[t] + g).min(b - 1);
+        for c in lo..=hi {
+            let v = range_bits(pf, a, c) + range_bits(pf, c, b);
+            if v < bv {
+                bv = v;
+                bc = c;
+            }
+        }
+        cuts[t] = bc;
+    }
+    cuts
+}
+
 /// Block boundaries (input positions) for a symbol list over n input bytes.
 pub fn split(syms: &[Sym], row: usize, n: usize) -> Vec<usize> {
     let (pos, sidx) = boundaries(syms, row, n);
@@ -509,6 +736,20 @@ pub fn split(syms: &[Sym], row: usize, n: usize) -> Vec<usize> {
         }
         pf.ll[c] = cur_ll;
         pf.dc[c] = cur_dc;
+    }
+    if unsafe { SPLIT_DP } >= 500 && unsafe { SPLIT_DP } < 999 {
+        let span = (unsafe { SPLIT_DP } - 500) as usize;
+        let cuts = split_dp_fast(&pf, k - 1, if span == 0 { usize::MAX } else { span });
+        return cuts.iter().map(|&c| pos[c]).collect();
+    }
+    if unsafe { SPLIT_DP } == 999 {
+        let cuts = split_dp_est(&pf, k - 1);
+        return cuts.iter().map(|&c| pos[c]).collect();
+    }
+    if unsafe { SPLIT_DP } > 0 {
+        let g = ((k - 1) / unsafe { SPLIT_DP } as usize).max(1);
+        let cuts = split_dp(&pf, &pos, g);
+        return cuts.iter().map(|&c| pos[c]).collect();
     }
     let whole = range_bits(&pf, 0, k - 1);
     let mut cuts = Vec::new();
@@ -532,12 +773,14 @@ pub fn deflate(d: &[u8], p: &Params) -> Vec<u8> {
 
 /// Write blocks of symbols as one deflate stream.
 pub fn write(blocks: &[Vec<Sym>]) -> Vec<u8> {
+    unsafe { HDR_BITS = 0; }
     let mut w = BitWriter::new();
     let nb = blocks.len();
     for (i, b) in blocks.iter().enumerate() {
         write_block(&mut w, b, i + 1 == nb);
     }
     w.finish();
+    crate::dbg(40, unsafe { (HDR_BITS / 8) as u32 }, nb as u32);
     w.out
 }
 
@@ -609,7 +852,15 @@ pub fn deflate_blocks(d: &[u8], p: &Params) -> Vec<Vec<Sym>> {
     }
     let mut syms = best_syms;
     let mut blocks_out: Vec<Vec<Sym>> = Vec::new();
-    let mut cuts = split(&syms, p.row, n);
+    let mut cuts = {
+        let saved = unsafe { SPLIT_DP };
+        if saved >= 1000 {
+            unsafe { SPLIT_DP = saved % 1000 };
+        }
+        let c = split(&syms, p.row, n);
+        unsafe { SPLIT_DP = saved };
+        c
+    };
     crate::dbg(12, cuts.len() as u32 - 1, {
         let mut t = 0u64;
         let mut pos = 0usize;
@@ -650,47 +901,101 @@ pub fn deflate_blocks(d: &[u8], p: &Params) -> Vec<Vec<Sym>> {
             let (bs, be) = (cuts[bi], cuts[bi + 1]);
             let mut best = block_bits(blk);
             let mut cand = Vec::new();
-            let mut last: Vec<Sym> = blk.clone();
-            let mut misses = 0;
-            for _ in 0..p.block_iters {
-                let (mut ll, mut dc) = counts(&last);
-                if misses > 0 {
-                    // blend with the best so far when the last pass did not improve
-                    let (bl, bd) = counts(blk);
-                    for i in 0..286 {
-                        ll[i] += bl[i];
-                    }
-                    for i in 0..30 {
-                        dc[i] += bd[i];
-                    }
-                }
-                let model = Model::from_counts(&ll, &dc);
-                cand.clear();
-                parse(d, &m, 0, bs, be, &model, &mut cost, &mut back, &mut cand);
-                let b = block_bits(&cand);
-                if b < best {
-                    best = b;
-                    blk.clone_from(&cand);
-                    misses = 0;
-                } else {
-                    misses += 1;
-                    if misses > unsafe { PATIENCE } {
-                        break;
-                    }
-                }
-                std::mem::swap(&mut last, &mut cand);
+            let basins = unsafe { BASINS };
+            let start_syms = blk.clone();
+            let mut overall: Option<(u64, Vec<Sym>)> = None;
+            for basin in 0..basins {
+            if basin > 0 {
+                // another start: the block parsed under the fixed code's costs (or uniform literal costs)
+                let model = if basin == 1 { Model::fixed() } else { let (ll, dc) = counts(&start_syms); let mut m = Model::from_counts(&ll, &dc); for x in m.lit.iter_mut() { *x = 8.0; } m };
+                let mut init = Vec::new();
+                parse(d, &m, 0, bs, be, &model, &mut cost, &mut back, &mut init);
+                *blk = init;
+                best = block_bits(blk);
             }
+            let mut last: Vec<Sym> = blk.clone();
+                let mut misses = 0;
+                let mut kicks = 0;
+                let mut rng: u32 = 0x9E3779B9 ^ (bs as u32);
+                for _ in 0..p.block_iters {
+                    let (mut ll, mut dc) = counts(&last);
+                    if misses > 0 {
+                        // blend with the best so far when the last pass did not improve
+                        let (bl, bd) = counts(blk);
+                        for i in 0..286 {
+                            ll[i] += bl[i];
+                        }
+                        for i in 0..30 {
+                            dc[i] += bd[i];
+                        }
+                    }
+                    if misses > unsafe { PATIENCE } {
+                        // stuck: perturb the best's statistics (deterministic) and go on from there
+                        if kicks >= unsafe { KICKS } {
+                            break;
+                        }
+                        kicks += 1;
+                        misses = 1;
+                        let (bl, bd) = counts(blk);
+                        ll = bl;
+                        dc = bd;
+                        let mut next = || {
+                            rng ^= rng << 13;
+                            rng ^= rng >> 17;
+                            rng ^= rng << 5;
+                            rng
+                        };
+                        for i in 0..286 {
+                            if next() % 3 == 0 {
+                                ll[i] = ll[i] * 3 / 4 + (next() % 2);
+                            }
+                        }
+                        for i in 0..30 {
+                            if next() % 3 == 0 {
+                                dc[i] = dc[i] * 3 / 4 + (next() % 2);
+                            }
+                        }
+                    }
+                    let model = Model::from_counts(&ll, &dc);
+                    cand.clear();
+                    parse(d, &m, 0, bs, be, &model, &mut cost, &mut back, &mut cand);
+                    let b = block_bits(&cand);
+                    if b < best {
+                        best = b;
+                        blk.clone_from(&cand);
+                        misses = 0;
+                    } else {
+                        misses += 1;
+                    }
+                    std::mem::swap(&mut last, &mut cand);
+                }
+    
+            if overall.as_ref().map_or(true, |o| best < o.0) {
+                overall = Some((best, blk.clone()));
+            }
+            }
+            let (ob, os) = overall.unwrap();
+            best = ob;
+            *blk = os;
             crate::dbg(13, bi as u32, (best / 8) as u32);
         }
         let tb = total_bits(&blocks);
-        crate::dbg(31, unsafe { (RELAX / 1000) as u32 }, 0);
+        crate::dbg(31, unsafe { (RELAX / 1000) as u32 }, unsafe { (POS / 1000) as u32 });
         crate::dbg(11, tb as u32 / 8, blocks.len() as u32);
         if blocks_out.is_empty() || tb < total_bits(&blocks_out) {
             blocks_out = blocks;
         }
         if round + 1 < p.rounds {
             syms = blocks_out.concat();
+            let mode = unsafe { SPLIT_DP };
+            let saved = mode;
+            // alternate split strategies between rounds (mode >= 1000: the first split uses mode % 1000, then the
+            // greedy split and that one in turn)
+            if mode >= 1000 {
+                unsafe { SPLIT_DP = if round % 2 == 0 { 0 } else { mode % 1000 } };
+            }
             cuts = split(&syms, p.row, n);
+            unsafe { SPLIT_DP = saved };
         }
     }
     blocks_out
