@@ -10,6 +10,8 @@ const HS: usize = 1 << HB;
 const WIN: usize = 32767;
 const NIL: u32 = u32::MAX;
 
+pub static mut PLANW: u64 = 0;
+
 pub struct Est {
     head: Vec<u32>,
     prev: Vec<u32>,
@@ -30,6 +32,7 @@ impl Est {
     /// Parse d lazily: chains of `depth`, matches also tried at the `extra` distances.
     pub fn parse(&mut self, d: &[u8], extra: [usize; 2], depth: u32) {
         let n = d.len();
+        unsafe { PLANW += (n as u64) * (4 + depth.min(128) as u64) / 8 };
         self.head.clear();
         self.head.resize(HS, NIL);
         if self.prev.len() < n {

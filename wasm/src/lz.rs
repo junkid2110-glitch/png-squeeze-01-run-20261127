@@ -245,11 +245,14 @@ pub fn find(d: &[u8], start: usize, end: usize, p: &MfParams) -> Matches {
         let base = pairs.len();
         let mut alts = [(0u16, 0u16); 30];
         bt(&mut t, d, i, limit, p.depth, Some(&mut pairs), if p.alt_codes { Some(&mut alts) } else { None });
-        // Keep at most 40 tree matches: the 8 shortest and the 32 longest.
-        if pairs.len() - base > 40 {
+        // Keep at most 40 tree matches: the 8 shortest and the 32 longest (6 longest once the lists grow large, so
+        // memory stays bounded on any image).
+        let cap = if pairs.len() > 30_000_000 { 6 } else { 40 };
+        if pairs.len() - base > cap {
             let cnt = pairs.len() - base;
-            pairs.copy_within(base + cnt - 32.., base + 8);
-            pairs.truncate(base + 40);
+            let keep_short = if cap == 40 { 8 } else { 0 };
+            pairs.copy_within(base + cnt - (cap - keep_short).., base + keep_short);
+            pairs.truncate(base + cap);
         }
         if p.alt_codes {
             // the longest match seen at each distance code that the tree's list does not already cover

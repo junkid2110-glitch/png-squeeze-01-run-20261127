@@ -47,6 +47,7 @@ for (const inst of manifest.instances) {
   const pts = ok ? Math.max(0, Math.min(1000, (1000 * (k.floor_bytes - png.length)) / (k.floor_bytes - k.target_bytes))) : 0;
   total += pts;
   n++;
+  if (!quiet) console.log(`parts ${ex.work_part(0)} ${ex.work_part(1)} ${ex.work_part(2)} ms ${ms.toFixed(0)}`);
   console.log(`${inst.id} ${k.theme.padEnd(5)} ${String(png.length).padStart(7)} B  scale ${String(k.scale_bytes).padStart(7)}  ratio ${(png.length / k.scale_bytes).toFixed(4)}  pts ${pts.toFixed(2).padStart(8)}  ${ok ? 'ok' : (back.why ?? 'MISMATCH')}  ${(ms / 1000).toFixed(2)} s`);
 }
-console.log(`mean ${(1000 * total / n).toFixed(0)}  (${n} images, ${((performance.now() - all) / 1000).toFixed(1)} s)`);
+console.log(`work ${ex.work()} mean ${(1000 * total / n).toFixed(0)}  (${n} images, ${((performance.now() - all) / 1000).toFixed(1)} s)`);

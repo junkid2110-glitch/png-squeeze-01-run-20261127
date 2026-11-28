@@ -101,6 +101,7 @@ pub fn brute_x(samples: &[u8], w: usize, h: usize, bpp: usize, depth: u32, switc
     let total = h * rowlen;
     let zero = vec![0u8; stride];
     let mut est = Inc::new(total, depth);
+    unsafe { crate::est::PLANW += total as u64 * 6 };
     if smart {
         est.extra = [bpp, rowlen];
         est.lit_check = true;

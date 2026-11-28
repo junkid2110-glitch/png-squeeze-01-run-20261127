@@ -29,8 +29,8 @@ static mut PARAMS: [u32; 32] = [
     512, // 1: tree depth, more bytes per pixel
     280, // 2: deep-run threshold
     30,  // 3: block iterations
-    5,   // 4: patience
-    2,   // 5: rounds
+    3,   // 4: patience
+    1,   // 5: rounds
     0,   // 6: second final when the runner-up is within this many per mille (0 = never)
     0,   // 7: extra 2D distance set
     0,   // 8: kicks
@@ -51,14 +51,47 @@ static mut PARAMS: [u32; 32] = [
     1,   // 23: run-friendly Huffman lengths
     40,  // 24: more basins only below this many kB of estimate
     0,   // 25: rounds for those light images
-    0, 0, 0, 0, 0, 0,
+    150, // 26: lighter work from this many kB of estimate
+    300, // 27: least work from this many kB of estimate
+    32,  // 28: tier-2 ranking depth
+    512, // 29: tier-2 tree depth
+    30,  // 30: tier-2 block iterations
+    24,  // 31: the set's time budget (predicted seconds at local speed)
 ];
+
+/// How much work an image gets, by its estimate in bytes: 0 full, 1 lighter, 2 least.
+fn tier_of(est: f64) -> usize {
+    if est < param(26) as f64 * 1000.0 {
+        0
+    } else if est < param(27) as f64 * 1000.0 {
+        1
+    } else {
+        2
+    }
+}
+
+/// Images compressed so far in this run and their predicted seconds (the time guard's state).
+static mut IMG_N: u32 = 0;
+static mut PRED: f64 = 0.0;
 
 /// The heaviest form's estimate of the image being compressed (bytes).
 static mut HEAVY: f64 = 0.0;
 
 pub(crate) fn param(k: usize) -> u32 {
     unsafe { (*std::ptr::addr_of!(PARAMS))[k] }
+}
+
+/// Work done so far in this run (millions of positions parsed or searched): deterministic, used to keep the whole
+/// set inside its time budget.
+#[no_mangle]
+pub extern "C" fn work() -> u32 {
+    unsafe { ((deflate::POS + deflate::FOUND + est::PLANW) / 1_000_000) as u32 }
+}
+
+/// The three work counters separately (millions): parse positions, search positions, planning units.
+#[no_mangle]
+pub extern "C" fn work_part(k: u32) -> u32 {
+    unsafe { ([deflate::POS, deflate::FOUND, est::PLANW][k as usize] / 100_000) as u32 }
 }
 
 #[no_mangle]
@@ -264,7 +297,8 @@ fn plans(forms: &[png::Form], wu: usize, hu: usize, effort: u32) -> Vec<Plan> {
                 HEAVY = heavy;
             }
         }
-        let rank_depth = if heavy < param(15) as f64 * 1000.0 { param(12) } else if heavy < 2.0 * param(15) as f64 * 1000.0 { param(12) / 3 } else { param(12) / 8 };
+        let tier = tier_of(heavy);
+        let rank_depth = [param(12), 32, param(28)][tier];
         let mut per_iter = per.into_iter();
         let mut per: Vec<Vec<f64>> = Vec::new();
         let mut per3: Vec<Vec<f64>> = Vec::new();
@@ -282,7 +316,8 @@ fn plans(forms: &[png::Form], wu: usize, hu: usize, effort: u32) -> Vec<Plan> {
         }
         let mut extra_plans: Vec<Vec<u8>> = vec![filter::minsum(&f.samples, wu, hu, f.bpp), filter::brute(&f.samples, wu, hu, f.bpp, 16, 0.0)];
         if param(9) & 1 != 0 {
-            for sw in [50.0, 200.0, 800.0] {
+            let sws: &[f64] = if tier == 0 { &[50.0, 200.0, 800.0] } else { &[200.0] };
+            for &sw in sws {
                 extra_plans.push(filter::brute(&f.samples, wu, hu, f.bpp, 16, sw));
             }
         }
@@ -294,7 +329,7 @@ fn plans(forms: &[png::Form], wu: usize, hu: usize, effort: u32) -> Vec<Plan> {
                 extra_plans.push(filter::viterbi(&per, hu, lam));
             }
         }
-        if param(18) & 2 != 0 {
+        if param(18) & 2 != 0 && tier == 0 {
             // row costs from a deeper parse priced by 64-row codes
             let mut per2: Vec<Vec<f64>> = Vec::new();
             for t in 0..5usize {
@@ -389,7 +424,31 @@ pub extern "C" fn compress(ptr: *const u8, w: u32, h: u32, effort: u32) -> u32 {
     let forms = forms_of(rgba);
     unsafe { HEAVY = 0.0 };
     let ranked = plans(&forms, wu, hu, effort);
-    let heavy = unsafe { HEAVY } > param(15) as f64 * 1000.0;
+    let tier = tier_of(unsafe { HEAVY });
+    let heavy = tier > 0;
+    // Set-wide time guard: a predicted cost per image (seconds, by its theme and estimate, fitted on local sets),
+    // summed over the images done; when this image's full work and a reserve for the ones left would pass the
+    // budget, it gets the fast final. Deterministic: it reads no clock.
+    let est_k = unsafe { HEAVY } / 1000.0;
+    let a = png::analyse(rgba);
+    let (c0, c1) = if a.colours.is_some() && !a.grey {
+        (0.89, 0.0701)
+    } else if a.grey {
+        (1.52, 0.0053)
+    } else if !a.opaque {
+        (2.62, 0.0040)
+    } else {
+        (2.29, 0.0043)
+    };
+    let pred = c0 + c1 * est_k;
+    let (done, spent) = unsafe { (IMG_N, PRED) };
+    let left = 7u32.saturating_sub(done) as f64;
+    let fast = spent + pred + left * 1.6 > param(31) as f64;
+    dbg(7, (pred * 1000.0) as u32, fast as u32);
+    unsafe {
+        IMG_N += 1;
+        PRED += if fast { pred * 0.6 } else { pred };
+    }
     dbg(6, unsafe { HEAVY } as u32, heavy as u32);
     // The optimal parse of the best one or two plans.
     let mut best: Option<Vec<u8>> = None;
@@ -403,7 +462,7 @@ pub extern "C" fn compress(ptr: *const u8, w: u32, h: u32, effort: u32) -> u32 {
     unsafe {
         deflate::PATIENCE = param(4);
         deflate::KICKS = param(8);
-        deflate::BASINS = if unsafe { HEAVY } < param(24) as f64 * 1000.0 { param(10).max(1) } else { 1 };
+        deflate::BASINS = if !fast && unsafe { HEAVY } < param(24) as f64 * 1000.0 { param(10).max(1) } else { 1 };
         deflate::SPLIT_DP = param(11);
         deflate::NO_FIXED = param(14);
         deflate::EXACT_TAIL = param(16);
@@ -444,9 +503,9 @@ pub extern "C" fn compress(ptr: *const u8, w: u32, h: u32, effort: u32) -> u32 {
         let raw = filter::apply(&f.samples, wu, hu, f.bpp, &c.plan);
         let stride = wu * f.bpp + 1;
         let fin = Params {
-            mf: MfParams { depth: if f.bpp == 1 { param(0) } else { param(1) }, extra: alt_dists(f.bpp, stride, param(7)), deep: param(2) as usize, deep_insert: true, alt_codes: param(7) & 8 != 0 },
+            mf: MfParams { depth: if fast { 128 } else if tier == 2 { param(29) } else if f.bpp == 1 { param(0) } else { param(1) }, extra: alt_dists(f.bpp, stride, param(7)), deep: param(2) as usize, deep_insert: true, alt_codes: param(7) & 8 != 0 },
             global_iters: 1,
-            block_iters: param(3),
+            block_iters: if fast { 12 } else { [param(3), param(3), param(30)][tier] },
             row: stride,
             rounds: if heavy { 1 } else if unsafe { HEAVY } < param(24) as f64 * 1000.0 { param(25).max(param(5)) } else { param(5) },
         };

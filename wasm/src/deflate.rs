@@ -141,6 +141,7 @@ pub static mut RELAX: u64 = 0;
 pub static mut HDR_BITS: u64 = 0;
 pub static mut PASSES: u64 = 0;
 pub static mut POS: u64 = 0;
+pub static mut FOUND: u64 = 0;
 pub static mut PATIENCE: u32 = 5;
 pub static mut KICKS: u32 = 0;
 pub static mut BASINS: u32 = 1;
@@ -181,65 +182,91 @@ pub fn parse(d: &[u8], m: &Matches, mstart: usize, s: usize, e: usize, model: &M
     back.clear();
     back.resize(n + 1, 0);
     cost[0] = 0.0;
-    for k in 0..n {
-        let c = cost[k];
-        let i = s + k;
-        let lc = c + model.lit[d[i] as usize];
-        if lc < cost[k + 1] {
-            cost[k + 1] = lc;
-            back[k + 1] = 0;
-        }
-        let rem = n - k;
-        if rem < 3 {
-            continue;
-        }
-        let a = m.offsets[i - mstart] as usize;
-        let b = m.offsets[i - mstart + 1] as usize;
-        if a == b {
-            continue;
-        }
-        // Candidates (length, cost of the distance, distance): every length up to a candidate's own is valid at its
-        // distance, so each length takes the cheapest distance among the candidates at least that long.
-        // Matches come longest first, each tagged with its distance code (lz::finish). Every length up to a match's
-        // own is valid at its distance, so each length takes the cheapest distance among the matches that reach it.
-        let p0 = m.pairs[a];
-        if p0 & F_EXACT != 0 {
-            for q in a..b {
-                let p = m.pairs[q];
-                let len = lz::plen(p);
-                if len <= rem {
-                    let t = c + model.dist[lz::pcode(p)] + model.len[len];
-                    if t < cost[k + len] {
-                        cost[k + len] = t;
-                        back[k + len] = lz::pack(len, lz::pdist(p));
+    // The hot loop: raw pointers (every index is in range by construction: k + len <= n for every relaxed length,
+    // cost and back hold n + 1 entries, model tables cover lengths 3..=258 and codes 0..30).
+    unsafe {
+        let costp = cost.as_mut_ptr();
+        let backp = back.as_mut_ptr();
+        let lenp = model.len.as_ptr();
+        let litp = model.lit.as_ptr();
+        let distp = model.dist.as_ptr();
+        let offs = m.offsets.as_ptr().add(s - mstart);
+        let pairs = m.pairs.as_ptr();
+        let dp = d.as_ptr().add(s);
+        for k in 0..n {
+            let c = *costp.add(k);
+            let lc = c + *litp.add(*dp.add(k) as usize);
+            if lc < *costp.add(k + 1) {
+                *costp.add(k + 1) = lc;
+                *backp.add(k + 1) = 0;
+            }
+            let a = *offs.add(k) as usize;
+            let b = *offs.add(k + 1) as usize;
+            if a == b {
+                continue;
+            }
+            let rem = n - k;
+            if rem < 3 {
+                continue;
+            }
+            let p0 = *pairs.add(a);
+            if p0 & F_EXACT != 0 {
+                for q in a..b {
+                    let p = *pairs.add(q);
+                    let len = lz::plen(p);
+                    if len <= rem {
+                        let t = c + *distp.add(lz::pcode(p)) + *lenp.add(len);
+                        if t < *costp.add(k + len) {
+                            *costp.add(k + len) = t;
+                            *backp.add(k + len) = lz::pack(len, lz::pdist(p));
+                        }
                     }
                 }
+                continue;
             }
-            continue;
-        }
-        let mut best_dc = f32::INFINITY;
-        let mut best_d = 0usize;
-        let mut q = a;
-        let mut hi = lz::plen(p0).min(rem);
-        while q < b {
-            let l_here = lz::plen(m.pairs[q]).min(rem);
-            while q < b && lz::plen(m.pairs[q]).min(rem) == l_here {
-                let p = m.pairs[q];
-                let dc = model.dist[lz::pcode(p)];
-                if dc < best_dc {
-                    best_dc = dc;
-                    best_d = lz::pdist(p);
+            let mut best_dc = f32::INFINITY;
+            let mut best_d = 0usize;
+            let mut q = a;
+            let mut hi = lz::plen(p0).min(rem);
+            while q < b {
+                let l_here = lz::plen(*pairs.add(q)).min(rem);
+                while q < b && lz::plen(*pairs.add(q)).min(rem) == l_here {
+                    let p = *pairs.add(q);
+                    let dc = *distp.add(lz::pcode(p));
+                    if dc < best_dc {
+                        best_dc = dc;
+                        best_d = lz::pdist(p);
+                    }
+                    q += 1;
                 }
-                q += 1;
+                let lo = if q < b { lz::plen(*pairs.add(q)).min(rem) + 1 } else { 3 }.max(3);
+                if lo <= hi {
+                    let cc = c + best_dc;
+                    let base = lz::pack(lo, best_d);
+                    if hi - lo >= 16 {
+                        relax(
+                            std::slice::from_raw_parts_mut(costp.add(k + lo), hi - lo + 1),
+                            std::slice::from_raw_parts_mut(backp.add(k + lo), hi - lo + 1),
+                            std::slice::from_raw_parts(lenp.add(lo), hi - lo + 1),
+                            cc,
+                            base,
+                        );
+                    } else {
+                        for l in lo..=hi {
+                            let t = cc + *lenp.add(l);
+                            let cp = costp.add(k + l);
+                            if t < *cp {
+                                *cp = t;
+                                *backp.add(k + l) = base + (((l - lo) as u32) << 16);
+                            }
+                        }
+                    }
+                }
+                if lo <= 3 {
+                    break;
+                }
+                hi = lo - 1;
             }
-            let lo = if q < b { lz::plen(m.pairs[q]).min(rem) + 1 } else { 3 }.max(3);
-            if lo <= hi {
-                relax(&mut cost[k + lo..=k + hi], &mut back[k + lo..=k + hi], &model.len[lo..=hi], c + best_dc, lz::pack(lo, best_d));
-            }
-            if lo <= 3 {
-                break;
-            }
-            hi = lo - 1;
         }
     }
     // Trace back.
@@ -907,6 +934,7 @@ pub fn row_bits(blocks: &[Vec<Sym>], rowlen: usize, nrows: usize) -> Vec<f64> {
 pub fn deflate_blocks(d: &[u8], p: &Params) -> Vec<Vec<Sym>> {
     let n = d.len();
     let m = lz::find(d, 0, n, &p.mf);
+    unsafe { FOUND += 3 * n as u64 };
     crate::dbg(30, m.pairs.len() as u32, n as u32);
     let mut cost = Vec::new();
     let mut back = Vec::new();
@@ -1040,8 +1068,11 @@ pub fn deflate_blocks(d: &[u8], p: &Params) -> Vec<Vec<Sym>> {
                     }
                     let model = Model::from_counts(&ll, &dc);
                     cand.clear();
+                    crate::dbg(90, 0, 0);
                     parse(d, &m, 0, bs, be, &model, &mut cost, &mut back, &mut cand);
+                    crate::dbg(91, 0, 0);
                     let b = block_bits(&cand);
+                    crate::dbg(92, 0, 0);
                     if b < best {
                         best = b;
                         blk.clone_from(&cand);
