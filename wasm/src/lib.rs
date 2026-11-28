@@ -24,7 +24,7 @@ pub(crate) fn dbg(tag: u32, a: u32, b: u32) {
 static mut RESULT: Vec<u8> = Vec::new();
 
 /// Tunables (defaults used by the entry; the local bench may override them with set_param).
-static mut PARAMS: [u32; 16] = [
+static mut PARAMS: [u32; 24] = [
     512, // 0: tree depth, 1 byte per pixel
     512, // 1: tree depth, more bytes per pixel
     280, // 2: deep-run threshold
@@ -41,6 +41,11 @@ static mut PARAMS: [u32; 16] = [
     720, // 13: ranking estimate strip rows (720 = one code for the image)
     0,   // 14: no fixed blocks (debug)
     250, // 15: heavy image threshold, kB of estimate
+    1,   // 16: exact-length passes after each block's iterations
+    0,   // 17: second final only for images lighter than this many kB of estimate
+    2,   // 18: extra plan sources
+    1,   // 19: extra palette orders
+    0, 0, 0, 0,
 ];
 
 /// The heaviest form's estimate of the image being compressed (bytes).
@@ -80,6 +85,97 @@ fn luminance_order(cols: &[(u32, u32)]) -> Vec<usize> {
     idx
 }
 
+/// Palette entries in the order their colours first appear in the image (rows top to bottom).
+fn first_order(rgba: &[u8], cols: &[(u32, u32)]) -> Vec<usize> {
+    let mut seen = vec![false; cols.len()];
+    let mut idx = Vec::with_capacity(cols.len());
+    let mut last = u32::MAX;
+    for p in rgba.chunks_exact(4) {
+        let w = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+        if w == last {
+            continue;
+        }
+        last = w;
+        let i = cols.binary_search_by(|c| c.0.cmp(&w)).unwrap();
+        if !seen[i] {
+            seen[i] = true;
+            idx.push(i);
+            if idx.len() == cols.len() {
+                break;
+            }
+        }
+    }
+    idx
+}
+
+static mut WIDTH: usize = 0;
+
+fn wu_of(_rgba: &[u8], _cols: &[(u32, u32)]) -> usize {
+    unsafe { WIDTH }
+}
+
+/// Palette entries chained so that colours that touch often (left/right and up/down neighbours) sit next to each
+/// other: greedy nearest-neighbour from the commonest colour, extending at whichever end gains more.
+fn adjacency_order(rgba: &[u8], cols: &[(u32, u32)], w: usize) -> Vec<usize> {
+    let n = cols.len();
+    let mut idx = vec![0u16; rgba.len() / 4];
+    let mut last = u32::MAX;
+    let mut li = 0u16;
+    for (k, p) in rgba.chunks_exact(4).enumerate() {
+        let wv = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+        if wv != last {
+            last = wv;
+            li = cols.binary_search_by(|c| c.0.cmp(&wv)).unwrap() as u16;
+        }
+        idx[k] = li;
+    }
+    let mut adj = vec![0u64; n * n];
+    for k in 0..idx.len() {
+        let a = idx[k] as usize;
+        if k % w != 0 {
+            let b = idx[k - 1] as usize;
+            if a != b {
+                adj[a * n + b] += 1;
+                adj[b * n + a] += 1;
+            }
+        }
+        if k >= w {
+            let b = idx[k - w] as usize;
+            if a != b {
+                adj[a * n + b] += 1;
+                adj[b * n + a] += 1;
+            }
+        }
+    }
+    let start = (0..n).max_by_key(|&i| (cols[i].1, u32::MAX - cols[i].0)).unwrap();
+    let mut used = vec![false; n];
+    used[start] = true;
+    let mut chain: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    chain.push_back(start);
+    for _ in 1..n {
+        let (head, tail) = (*chain.front().unwrap(), *chain.back().unwrap());
+        let mut best = (0u64, 0u32, usize::MAX, false);
+        for c in 0..n {
+            if used[c] {
+                continue;
+            }
+            let (wh, wt) = (adj[head * n + c], adj[tail * n + c]);
+            let (wgt, front) = if wh > wt { (wh, true) } else { (wt, false) };
+            let key = (wgt, cols[c].1);
+            if best.2 == usize::MAX || key > (best.0, best.1) {
+                best = (wgt, cols[c].1, c, front);
+            }
+        }
+        used[best.2] = true;
+        if best.3 {
+            chain.push_front(best.2);
+        } else {
+            chain.push_back(best.2);
+        }
+    }
+    chain.into_iter().collect()
+}
+
 fn count_order(cols: &[(u32, u32)]) -> Vec<usize> {
     let mut idx: Vec<usize> = (0..cols.len()).collect();
     idx.sort_by_key(|&i| (u32::MAX - cols[i].1, cols[i].0));
@@ -110,6 +206,12 @@ fn forms_of(rgba: &[u8]) -> Vec<png::Form> {
     if let Some(cols) = &a.colours {
         forms.push(png::palette_form(rgba, cols, &luminance_order(cols), "pal-lum"));
         forms.push(png::palette_form(rgba, cols, &count_order(cols), "pal-count"));
+        if param(19) & 1 != 0 {
+            forms.push(png::palette_form(rgba, cols, &first_order(rgba, cols), "pal-first"));
+        }
+        if param(19) & 2 != 0 {
+            forms.push(png::palette_form(rgba, cols, &adjacency_order(rgba, cols, wu_of(rgba, cols)), "pal-adj"));
+        }
     }
     if a.colours.is_none() || a.grey {
         forms.push(png::channel_form(rgba, &a));
@@ -158,12 +260,15 @@ fn plans(forms: &[png::Form], wu: usize, hu: usize, effort: u32) -> Vec<Plan> {
         let rank_depth = if heavy < param(15) as f64 * 1000.0 { param(12) } else if heavy < 2.0 * param(15) as f64 * 1000.0 { param(12) / 3 } else { param(12) / 8 };
         let mut per_iter = per.into_iter();
         let mut per: Vec<Vec<f64>> = Vec::new();
+        let mut per3: Vec<Vec<f64>> = Vec::new();
         for t in 0..5u8 {
             let plan = vec![t; hu];
             let raw = &raws[t as usize];
             let rows = per_iter.next().unwrap();
             est.parse(raw, extra, rank_depth);
-            let bits = est::price(&est.syms, stride, hu, param(13) as usize, None) + chunks;
+            let mut rows3 = Vec::new();
+            let bits = est::price(&est.syms, stride, hu, param(13) as usize, Some(&mut rows3)) + chunks;
+            per3.push(rows3);
             dbg(2, (fi * 100 + t as usize) as u32, (bits / 8.0) as u32);
             per.push(rows);
             out.push(Plan { id: (fi * 100 + t as usize) as u32, form: fi, plan, bits });
@@ -176,6 +281,34 @@ fn plans(forms: &[png::Form], wu: usize, hu: usize, effort: u32) -> Vec<Plan> {
         }
         for lam in [150.0f64, 500.0, 1500.0, 5000.0] {
             extra_plans.push(filter::viterbi(&per, hu, lam));
+        }
+        if param(18) & 1 != 0 {
+            for lam in [50.0f64, 15000.0] {
+                extra_plans.push(filter::viterbi(&per, hu, lam));
+            }
+        }
+        if param(18) & 2 != 0 {
+            // row costs from a deeper parse priced by 64-row codes
+            let mut per2: Vec<Vec<f64>> = Vec::new();
+            for t in 0..5usize {
+                est.parse(&raws[t], extra, 32);
+                let mut rows = Vec::new();
+                est::price(&est.syms, stride, hu, 64, Some(&mut rows));
+                per2.push(rows);
+            }
+            for lam in [150.0f64, 500.0, 1500.0, 5000.0] {
+                extra_plans.push(filter::viterbi(&per2, hu, lam));
+            }
+        }
+        if param(18) & 8 != 0 {
+            for lam in [150.0f64, 500.0, 1500.0, 5000.0] {
+                extra_plans.push(filter::viterbi(&per3, hu, lam));
+            }
+        }
+        if param(18) & 4 != 0 {
+            for sw in [0.0, 100.0, 400.0] {
+                extra_plans.push(filter::brute(&f.samples, wu, hu, f.bpp, 64, sw));
+            }
         }
         for (k, plan) in extra_plans.into_iter().enumerate() {
             if out.iter().any(|p| p.form == fi && p.plan == plan) {
@@ -230,6 +363,7 @@ fn plans(forms: &[png::Form], wu: usize, hu: usize, effort: u32) -> Vec<Plan> {
 pub extern "C" fn compress(ptr: *const u8, w: u32, h: u32, effort: u32) -> u32 {
     let rgba = unsafe { std::slice::from_raw_parts(ptr, (w * h * 4) as usize) };
     let (wu, hu) = (w as usize, h as usize);
+    unsafe { WIDTH = wu };
     let forms = forms_of(rgba);
     unsafe { HEAVY = 0.0 };
     let ranked = plans(&forms, wu, hu, effort);
@@ -239,7 +373,7 @@ pub extern "C" fn compress(ptr: *const u8, w: u32, h: u32, effort: u32) -> u32 {
     let mut best: Option<Vec<u8>> = None;
     let finals = if effort >= 100 {
         ranked.len()
-    } else if ranked.len() > 1 && ranked[1].bits < ranked[0].bits * (1.0 + param(6) as f64 / 1000.0) {
+    } else if ranked.len() > 1 && ranked[1].bits < ranked[0].bits * (1.0 + param(6) as f64 / 1000.0) && unsafe { HEAVY } < param(17) as f64 * 1000.0 {
         2
     } else {
         1
@@ -250,6 +384,7 @@ pub extern "C" fn compress(ptr: *const u8, w: u32, h: u32, effort: u32) -> u32 {
         deflate::BASINS = param(10).max(1);
         deflate::SPLIT_DP = param(11);
         deflate::NO_FIXED = param(14);
+        deflate::EXACT_TAIL = param(16);
     }
     for c in ranked.iter().take(finals) {
         let f = &forms[c.form];
@@ -281,9 +416,10 @@ pub extern "C" fn compress(ptr: *const u8, w: u32, h: u32, effort: u32) -> u32 {
 /// Test hook: raw deflate of a buffer with explicit settings (for local checks only).
 #[no_mangle]
 pub extern "C" fn deflate_raw(ptr: *const u8, n: u32, depth: u32, giters: u32, biters: u32, rounds: u32, stride: u32, bpp: u32, deep: u32) -> u32 {
-    unsafe { deflate::PATIENCE = giters / 10 % 10; deflate::KICKS = giters / 100 % 10; deflate::BASINS = 1 + giters / 1000 % 10; deflate::SPLIT_DP = giters / 10000; }
+    unsafe { deflate::PATIENCE = giters / 10 % 10; deflate::KICKS = giters / 100 % 10; deflate::BASINS = 1 + giters / 1000 % 10; deflate::SPLIT_DP = giters / 10000 % 10000; deflate::ZERO_PEN10 = 10 + bpp / 100; deflate::EXACT_TAIL = giters / 100000000; }
     let giters = giters % 10;
     let d = unsafe { std::slice::from_raw_parts(ptr, n as usize) };
+    let bpp = bpp % 100;
     let p = Params {
         mf: MfParams { depth, extra: alt_dists(bpp as usize, (stride & 0x7fffffff) as usize, 0), deep: deep as usize, deep_insert: true, alt_codes: stride & 0x80000000 != 0 },
         global_iters: giters,

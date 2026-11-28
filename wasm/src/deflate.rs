@@ -70,7 +70,7 @@ impl Model {
         let ld = (td.max(1) as f64).log2();
         let mut llc = [0f32; 286];
         for s in 0..286 {
-            llc[s] = if ll[s] == 0 { (lt + 1.0) as f32 } else { (lt - (ll[s] as f64).log2()) as f32 };
+            llc[s] = if ll[s] == 0 { (lt + zero_pen()) as f32 } else { (lt - (ll[s] as f64).log2()) as f32 };
         }
         for s in 0..256 {
             m.lit[s] = llc[s];
@@ -79,8 +79,28 @@ impl Model {
             m.len[l] = llc[T.len_sym[l] as usize] + T.len_extra[l] as f32;
         }
         for c in 0..30 {
-            let b = if dc[c] == 0 { (ld + 1.0) as f32 } else { (ld - (dc[c] as f64).log2()) as f32 };
+            let b = if dc[c] == 0 { (ld + zero_pen()) as f32 } else { (ld - (dc[c] as f64).log2()) as f32 };
             m.dist[c] = b + T.dist_ebits[c] as f32;
+        }
+        m
+    }
+
+    /// Costs from a block's actual code lengths (unused symbols priced at `unused` bits).
+    pub fn from_lengths(ll: &[u32; 286], dc: &[u32; 30], unused: f32) -> Model {
+        let mut lll = [0u8; 286];
+        let mut dl = [0u8; 30];
+        huff::lengths(ll, 15, &mut lll);
+        huff::lengths(dc, 15, &mut dl);
+        let mut m = Model { lit: [0.0; 256], len: [0.0; 259], dist: [0.0; 30] };
+        let c = |l: u8| if l == 0 { unused } else { l as f32 };
+        for s in 0..256 {
+            m.lit[s] = c(lll[s]);
+        }
+        for l in 3..259 {
+            m.len[l] = c(lll[T.len_sym[l] as usize]) + T.len_extra[l] as f32;
+        }
+        for k in 0..30 {
+            m.dist[k] = c(dl[k]) + T.dist_ebits[k] as f32;
         }
         m
     }
@@ -126,6 +146,12 @@ pub static mut KICKS: u32 = 0;
 pub static mut BASINS: u32 = 1;
 pub static mut SPLIT_DP: u32 = 0;
 pub static mut NO_FIXED: u32 = 0;
+pub static mut ZERO_PEN10: u32 = 10;
+pub static mut EXACT_TAIL: u32 = 0;
+
+fn zero_pen() -> f64 {
+    unsafe { ZERO_PEN10 as f64 / 10.0 }
+}
 
 /// Relax a run of lengths at one distance: cost[j] = min(cost[j], dc + lens[j]), back[j] = base + (j << 16) where
 /// it improves. Written without branches so it vectorises.
@@ -993,6 +1019,19 @@ pub fn deflate_blocks(d: &[u8], p: &Params) -> Vec<Vec<Sym>> {
             let (ob, os) = overall.unwrap();
             best = ob;
             *blk = os;
+            for _ in 0..unsafe { EXACT_TAIL } {
+                let (ll, dc) = counts(blk);
+                let model = Model::from_lengths(&ll, &dc, 14.0);
+                cand.clear();
+                parse(d, &m, 0, bs, be, &model, &mut cost, &mut back, &mut cand);
+                let b = block_bits(&cand);
+                if b < best {
+                    best = b;
+                    blk.clone_from(&cand);
+                } else {
+                    break;
+                }
+            }
             crate::dbg(13, bi as u32, (best / 8) as u32);
         }
         let tb = total_bits(&blocks);
