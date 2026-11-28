@@ -39,8 +39,12 @@ static mut PARAMS: [u32; 16] = [
     0,   // 11: split mode
     128, // 12: ranking estimate chain depth
     720, // 13: ranking estimate strip rows (720 = one code for the image)
-    0, 0,
+    0,   // 14: no fixed blocks (debug)
+    250, // 15: heavy image threshold, kB of estimate
 ];
+
+/// The heaviest form's estimate of the image being compressed (bytes).
+static mut HEAVY: f64 = 0.0;
 
 pub(crate) fn param(k: usize) -> u32 {
     unsafe { (*std::ptr::addr_of!(PARAMS))[k] }
@@ -132,13 +136,33 @@ fn plans(forms: &[png::Form], wu: usize, hu: usize, effort: u32) -> Vec<Plan> {
         let extra = [f.bpp, stride];
         let chunks = 8.0 * png::chunk_bytes(f) as f64;
         let mut per: Vec<Vec<f64>> = Vec::new();
+        let mut raws: Vec<Vec<u8>> = Vec::new();
+        let mut cheapest = f64::INFINITY;
         for t in 0..5u8 {
             let plan = vec![t; hu];
             let raw = filter::apply(&f.samples, wu, hu, f.bpp, &plan);
             est.parse(&raw, extra, depth);
             let mut rows = Vec::new();
-            est::price(&est.syms, stride, hu, strip, Some(&mut rows));
-            est.parse(&raw, extra, param(12));
+            let b = est::price(&est.syms, stride, hu, strip, Some(&mut rows));
+            cheapest = cheapest.min(b);
+            per.push(rows);
+            raws.push(raw);
+        }
+        // How heavy the image is (bytes of its cheapest uniform plan, roughly): heavy images get shallower searches.
+        let heavy = cheapest / 8.0;
+        unsafe {
+            if heavy > *std::ptr::addr_of!(HEAVY) {
+                HEAVY = heavy;
+            }
+        }
+        let rank_depth = if heavy < param(15) as f64 * 1000.0 { param(12) } else if heavy < 2.0 * param(15) as f64 * 1000.0 { param(12) / 3 } else { param(12) / 8 };
+        let mut per_iter = per.into_iter();
+        let mut per: Vec<Vec<f64>> = Vec::new();
+        for t in 0..5u8 {
+            let plan = vec![t; hu];
+            let raw = &raws[t as usize];
+            let rows = per_iter.next().unwrap();
+            est.parse(raw, extra, rank_depth);
             let bits = est::price(&est.syms, stride, hu, param(13) as usize, None) + chunks;
             dbg(2, (fi * 100 + t as usize) as u32, (bits / 8.0) as u32);
             per.push(rows);
@@ -158,7 +182,7 @@ fn plans(forms: &[png::Form], wu: usize, hu: usize, effort: u32) -> Vec<Plan> {
                 continue;
             }
             let raw = filter::apply(&f.samples, wu, hu, f.bpp, &plan);
-            est.parse(&raw, extra, param(12));
+            est.parse(&raw, extra, rank_depth);
             let bits = est::price(&est.syms, stride, hu, param(13) as usize, None) + chunks;
             dbg(2, (fi * 100 + 10 + k) as u32, (bits / 8.0) as u32);
             out.push(Plan { id: (fi * 100 + 10 + k) as u32, form: fi, plan, bits });
@@ -207,7 +231,10 @@ pub extern "C" fn compress(ptr: *const u8, w: u32, h: u32, effort: u32) -> u32 {
     let rgba = unsafe { std::slice::from_raw_parts(ptr, (w * h * 4) as usize) };
     let (wu, hu) = (w as usize, h as usize);
     let forms = forms_of(rgba);
+    unsafe { HEAVY = 0.0 };
     let ranked = plans(&forms, wu, hu, effort);
+    let heavy = unsafe { HEAVY } > param(15) as f64 * 1000.0;
+    dbg(6, unsafe { HEAVY } as u32, heavy as u32);
     // The optimal parse of the best one or two plans.
     let mut best: Option<Vec<u8>> = None;
     let finals = if effort >= 100 {
@@ -222,17 +249,18 @@ pub extern "C" fn compress(ptr: *const u8, w: u32, h: u32, effort: u32) -> u32 {
         deflate::KICKS = param(8);
         deflate::BASINS = param(10).max(1);
         deflate::SPLIT_DP = param(11);
+        deflate::NO_FIXED = param(14);
     }
     for c in ranked.iter().take(finals) {
         let f = &forms[c.form];
         let raw = filter::apply(&f.samples, wu, hu, f.bpp, &c.plan);
         let stride = wu * f.bpp + 1;
         let fin = Params {
-            mf: MfParams { depth: if f.bpp == 1 { param(0) } else { param(1) }, extra: alt_dists(f.bpp, stride, param(7)), deep: param(2) as usize, deep_insert: true },
+            mf: MfParams { depth: if f.bpp == 1 { param(0) } else { param(1) }, extra: alt_dists(f.bpp, stride, param(7)), deep: param(2) as usize, deep_insert: true, alt_codes: param(7) & 8 != 0 },
             global_iters: 1,
             block_iters: param(3),
             row: stride,
-            rounds: param(5),
+            rounds: if heavy { 1 } else { param(5) },
         };
         let d = deflate::deflate(&raw, &fin);
         let z = png::zlib_wrap(&d, &raw);
@@ -257,10 +285,10 @@ pub extern "C" fn deflate_raw(ptr: *const u8, n: u32, depth: u32, giters: u32, b
     let giters = giters % 10;
     let d = unsafe { std::slice::from_raw_parts(ptr, n as usize) };
     let p = Params {
-        mf: MfParams { depth, extra: alt_dists(bpp as usize, stride as usize, 0), deep: deep as usize, deep_insert: true },
+        mf: MfParams { depth, extra: alt_dists(bpp as usize, (stride & 0x7fffffff) as usize, 0), deep: deep as usize, deep_insert: true, alt_codes: stride & 0x80000000 != 0 },
         global_iters: giters,
         block_iters: biters,
-        row: stride as usize,
+        row: (stride & 0x7fffffff) as usize,
         rounds,
     };
     let out = deflate::deflate(d, &p);

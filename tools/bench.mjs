@@ -11,14 +11,17 @@ let effort = 1;
 let quiet = false;
 const ids = [];
 const params = [];
+let setDir = null;
 for (let i = 1; i < args.length; i++) {
   if (args[i] === '--effort') effort = Number(args[++i]);
   else if (args[i] === '--quiet') quiet = true;
+  else if (args[i] === '--set') setDir = resolve(args[++i]);
   else if (args[i] === '--param') params.push(args[++i].split('=').map(Number));
   else ids.push(args[i]);
 }
 const { decodePng } = await import(join(kit, 'program/scorer/checker/png.mjs'));
-const manifest = JSON.parse(readFileSync(join(kit, 'practice/reference/manifest.json'), 'utf8'));
+const base = setDir ?? join(kit, 'practice');
+const manifest = JSON.parse(readFileSync(join(base, 'reference/manifest.json'), 'utf8'));
 let t0 = performance.now();
 let last = t0;
 const ex = load((tag, a, b) => {
@@ -32,7 +35,7 @@ let n = 0;
 const all = performance.now();
 for (const inst of manifest.instances) {
   if (ids.length && !ids.includes(inst.id)) continue;
-  const img = decode(new Uint8Array(readFileSync(join(kit, 'practice/input', inst.id, 'image.png'))));
+  const img = decode(new Uint8Array(readFileSync(join(base, 'input', inst.id, 'image.png'))));
   t0 = performance.now();
   last = t0;
   const png = squeeze(ex, img.rgba, img.width, img.height, effort);

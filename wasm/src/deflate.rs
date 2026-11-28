@@ -125,6 +125,7 @@ pub static mut PATIENCE: u32 = 5;
 pub static mut KICKS: u32 = 0;
 pub static mut BASINS: u32 = 1;
 pub static mut SPLIT_DP: u32 = 0;
+pub static mut NO_FIXED: u32 = 0;
 
 /// Relax a run of lengths at one distance: cost[j] = min(cost[j], dc + lens[j]), back[j] = base + (j << 16) where
 /// it improves. Written without branches so it vectorises.
@@ -341,7 +342,7 @@ pub fn write_block(w: &mut BitWriter, syms: &[Sym], last: bool) {
     for c in 0..30 {
         fixed_extra += dc[c] as u64 * T.dist_ebits[c] as u64;
     }
-    let use_fixed = fixed - fixed_extra < dyn_bits;
+    let use_fixed = fixed - fixed_extra < dyn_bits && unsafe { NO_FIXED } == 0;
     w.put(last as u32, 1);
     if use_fixed {
         w.put(1, 2);
@@ -373,8 +374,23 @@ pub fn write_block(w: &mut BitWriter, syms: &[Sym], last: bool) {
     }
     let mut llc = [0u16; 286];
     let mut dcode = [0u16; 30];
-    huff::codes(&lll, &mut llc);
-    huff::codes(&dl, &mut dcode);
+    if use_fixed {
+        // the fixed code is defined over all 288 lengths (and 32 distance codes): build it from them
+        let mut fl = [0u8; 288];
+        for s in 0..288 {
+            fl[s] = if s < 144 { 8 } else if s < 256 { 9 } else if s < 280 { 7 } else { 8 };
+        }
+        let mut fc = [0u16; 288];
+        huff::codes(&fl, &mut fc);
+        llc.copy_from_slice(&fc[..286]);
+        let fd = [5u8; 32];
+        let mut fdc = [0u16; 32];
+        huff::codes(&fd, &mut fdc);
+        dcode.copy_from_slice(&fdc[..30]);
+    } else {
+        huff::codes(&lll, &mut llc);
+        huff::codes(&dl, &mut dcode);
+    }
     for s in syms {
         if s.dist == 0 {
             let v = s.litlen as usize;

@@ -63,7 +63,8 @@ fn match_len(d: &[u8], a: usize, b: usize, start: usize, limit: usize) -> usize 
 /// Insert position `pos` into the tree and, when `out` is given, push the matches found (rising length, rising distance).
 /// Returns the longest length found.
 #[inline(always)]
-fn bt(t: &mut Tree, d: &[u8], pos: usize, limit: usize, depth: u32, out: Option<&mut Vec<u32>>) -> (usize, usize) {
+fn bt(t: &mut Tree, d: &[u8], pos: usize, limit: usize, depth: u32, out: Option<&mut Vec<u32>>, alts: Option<&mut [(u16, u16); 30]>) -> (usize, usize) {
+    let mut alts = alts;
     let h = hash3(d, pos);
     let mut cur = t.head[h];
     t.head[h] = pos as u32;
@@ -89,6 +90,14 @@ fn bt(t: &mut Tree, d: &[u8], pos: usize, limit: usize, depth: u32, out: Option<
         let mut len = len0.min(len1);
         if d[c + len] == d[pos + len] {
             len = match_len(d, c, pos, len + 1, limit);
+            if let Some(a) = alts.as_deref_mut() {
+                if len >= 3 {
+                    let code = crate::deflate::dist_code(delta);
+                    if len as u16 > a[code].0 {
+                        a[code] = (len as u16, delta as u16);
+                    }
+                }
+            }
             if len > best {
                 best = len;
                 best_dist = delta;
@@ -134,6 +143,8 @@ pub struct MfParams {
     pub deep: usize,
     /// Whether deep positions are still inserted into the tree.
     pub deep_insert: bool,
+    /// Also list the longest match the walk saw at each distance code.
+    pub alt_codes: bool,
 }
 
 /// Find matches for every position of data[start..end) (earlier bytes from max(0, start - WSIZE) serve as history).
@@ -145,7 +156,7 @@ pub fn find(d: &[u8], start: usize, end: usize, p: &MfParams) -> Matches {
     while i < start {
         let limit = (end - i).min(MAX_LEN);
         if limit >= 3 {
-            bt(&mut t, d, i, limit, p.depth, None);
+            bt(&mut t, d, i, limit, p.depth, None, None);
         }
         i += 1;
     }
@@ -201,19 +212,39 @@ pub fn find(d: &[u8], start: usize, end: usize, p: &MfParams) -> Matches {
                 }
                 offsets.push(pairs.len() as u32);
                 if p.deep_insert {
-                    bt(&mut t, d, i, limit, p.depth, None);
+                    bt(&mut t, d, i, limit, p.depth, None, None);
                 }
                 i += 1;
                 continue;
             }
         }
         let base = pairs.len();
-        bt(&mut t, d, i, limit, p.depth, Some(&mut pairs));
+        let mut alts = [(0u16, 0u16); 30];
+        bt(&mut t, d, i, limit, p.depth, Some(&mut pairs), if p.alt_codes { Some(&mut alts) } else { None });
         // Keep at most 40 tree matches: the 8 shortest and the 32 longest.
         if pairs.len() - base > 40 {
             let cnt = pairs.len() - base;
             pairs.copy_within(base + cnt - 32.., base + 8);
             pairs.truncate(base + 40);
+        }
+        if p.alt_codes {
+            // the longest match seen at each distance code that the tree's list does not already cover
+            for code in 0..30 {
+                let (l, dd) = alts[code];
+                if l < 3 {
+                    continue;
+                }
+                let mut dup = false;
+                for &q in &pairs[base..] {
+                    if plen(q) >= l as usize && crate::deflate::dist_code(pdist(q)) == code {
+                        dup = true;
+                        break;
+                    }
+                }
+                if !dup {
+                    pairs.push(pack(l as usize, dd as usize) | F_SPECIAL);
+                }
+            }
         }
         // Extra 2D distances.
         for &ed in p.extra.iter() {
