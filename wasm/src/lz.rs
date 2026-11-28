@@ -1,0 +1,240 @@
+// Match finding for deflate: a binary-tree match finder (each position's tree of earlier positions sharing its hash,
+// ordered by their strings, newest at the root) that lists, for every position, the matches of rising length at the
+// nearest distance found for each, plus the image's own 2D distances (the pixel to the left, the row above) as extra
+// candidates, and long runs ("streaks") of one distance collapsed to a single choice per position.
+
+pub const WSIZE: usize = 32768;
+const WMASK: usize = WSIZE - 1;
+pub const MAX_LEN: usize = 258;
+const HBITS: u32 = 20;
+const HSIZE: usize = 1 << HBITS;
+const NIL: u32 = u32::MAX;
+
+/// A match packed as (len << 16) | (dist - 1), with flags.
+pub const F_SPECIAL: u32 = 1 << 31; // enumerate every length 3..=len at this distance
+pub const F_EXACT: u32 = 1 << 30; // only this exact length (streak)
+pub const LEN_MASK: u32 = 0x1ff;
+
+#[inline(always)]
+pub fn pack(len: usize, dist: usize) -> u32 {
+    ((len as u32) << 16) | (dist as u32 - 1)
+}
+#[inline(always)]
+pub fn plen(p: u32) -> usize {
+    ((p >> 16) & LEN_MASK) as usize
+}
+#[inline(always)]
+pub fn pdist(p: u32) -> usize {
+    (p & 0xffff) as usize + 1
+}
+
+pub struct Matches {
+    /// offsets[i]..offsets[i+1] index `pairs` for position i (relative to the block start).
+    pub offsets: Vec<u32>,
+    pub pairs: Vec<u32>,
+}
+
+struct Tree {
+    head: Vec<u32>,
+    son: Vec<u32>,
+}
+
+impl Tree {
+    fn new() -> Tree {
+        Tree { head: vec![NIL; HSIZE], son: vec![NIL; 2 * WSIZE] }
+    }
+}
+
+#[inline(always)]
+fn hash3(d: &[u8], i: usize) -> usize {
+    let v = (d[i] as u32) | ((d[i + 1] as u32) << 8) | ((d[i + 2] as u32) << 16);
+    (v.wrapping_mul(0x9E3779B1) >> (32 - HBITS)) as usize
+}
+
+#[inline(always)]
+fn match_len(d: &[u8], a: usize, b: usize, start: usize, limit: usize) -> usize {
+    let mut l = start;
+    while l < limit && d[a + l] == d[b + l] {
+        l += 1;
+    }
+    l
+}
+
+/// Insert position `pos` into the tree and, when `out` is given, push the matches found (rising length, rising distance).
+/// Returns the longest length found.
+#[inline(always)]
+fn bt(t: &mut Tree, d: &[u8], pos: usize, limit: usize, depth: u32, out: Option<&mut Vec<u32>>) -> (usize, usize) {
+    let h = hash3(d, pos);
+    let mut cur = t.head[h];
+    t.head[h] = pos as u32;
+    let cyc = pos & WMASK;
+    let mut ptr0 = (cyc << 1) + 1; // right child slot (greater)
+    let mut ptr1 = cyc << 1; // left child slot (smaller)
+    let mut len0 = 0usize;
+    let mut len1 = 0usize;
+    let mut best = 2usize;
+    let mut best_dist = 0usize;
+    let mut cnt = depth;
+    let mut out = out;
+    loop {
+        if cur == NIL || pos <= cur as usize || pos - cur as usize >= WSIZE || cnt == 0 {
+            t.son[ptr0] = NIL;
+            t.son[ptr1] = NIL;
+            break;
+        }
+        cnt -= 1;
+        let c = cur as usize;
+        let delta = pos - c;
+        let pair = (c & WMASK) << 1;
+        let mut len = len0.min(len1);
+        if d[c + len] == d[pos + len] {
+            len = match_len(d, c, pos, len + 1, limit);
+            if len > best {
+                best = len;
+                best_dist = delta;
+                if let Some(o) = out.as_deref_mut() {
+                    o.push(pack(len, delta));
+                }
+                if len >= limit {
+                    t.son[ptr1] = t.son[pair];
+                    t.son[ptr0] = t.son[pair + 1];
+                    break;
+                }
+            }
+        }
+        if len >= limit {
+            // equal up to the limit without being longer than best: splice as above
+            t.son[ptr1] = t.son[pair];
+            t.son[ptr0] = t.son[pair + 1];
+            break;
+        }
+        if d[c + len] < d[pos + len] {
+            t.son[ptr1] = cur;
+            ptr1 = pair + 1;
+            cur = t.son[ptr1];
+            len1 = len;
+        } else {
+            t.son[ptr0] = cur;
+            ptr0 = pair;
+            cur = t.son[ptr0];
+            len0 = len;
+        }
+    }
+    (best, best_dist)
+}
+
+/// Settings of the match finder.
+#[derive(Clone, Copy)]
+pub struct MfParams {
+    pub depth: u32,
+    /// Extra distances tried at every position (0 = unused): the left pixel and the row above, for instance.
+    pub extra: [usize; 3],
+    /// Positions whose run at distance 1 or an extra distance goes on for at least this many bytes are "deep": no
+    /// tree search there, only the full-length matches at those distances (0 = off).
+    pub deep: usize,
+    /// Whether deep positions are still inserted into the tree.
+    pub deep_insert: bool,
+}
+
+/// Find matches for every position of data[start..end) (earlier bytes from max(0, start - WSIZE) serve as history).
+pub fn find(d: &[u8], start: usize, end: usize, p: &MfParams) -> Matches {
+    let mut t = Tree::new();
+    let hist = start.saturating_sub(WSIZE);
+    // Prime the tree with the history.
+    let mut i = hist;
+    while i < start {
+        let limit = (end - i).min(MAX_LEN);
+        if limit >= 3 {
+            bt(&mut t, d, i, limit, p.depth, None);
+        }
+        i += 1;
+    }
+    let n = end - start;
+    // Run lengths (capped) at the deep distances, from each position forward.
+    let mut dd: Vec<usize> = vec![1];
+    for &e in p.extra.iter() {
+        if e != 0 && !dd.contains(&e) && e < WSIZE {
+            dd.push(e);
+        }
+    }
+    let runs: Vec<Vec<u16>> = if p.deep > 0 {
+        dd.iter()
+            .map(|&dist| {
+                let mut r = vec![0u16; n + 1];
+                let mut j = end;
+                while j > start {
+                    j -= 1;
+                    if j >= dist && d[j] == d[j - dist] {
+                        r[j - start] = r[j - start + 1].saturating_add(1);
+                    }
+                }
+                r
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut offsets = Vec::with_capacity(n + 1);
+    let mut pairs: Vec<u32> = Vec::with_capacity(n * 2);
+    let mut i = start;
+    offsets.push(0);
+    while i < end {
+        let limit = (end - i).min(MAX_LEN);
+        if limit < 3 {
+            offsets.push(pairs.len() as u32);
+            i += 1;
+            continue;
+        }
+        if p.deep > 0 && limit == MAX_LEN {
+            let k = i - start;
+            let mut deep = false;
+            for r in runs.iter() {
+                if r[k] as usize >= p.deep {
+                    deep = true;
+                }
+            }
+            if deep {
+                for (q, r) in runs.iter().enumerate() {
+                    if r[k] as usize >= MAX_LEN {
+                        pairs.push(pack(MAX_LEN, dd[q]) | F_EXACT);
+                    }
+                }
+                offsets.push(pairs.len() as u32);
+                if p.deep_insert {
+                    bt(&mut t, d, i, limit, p.depth, None);
+                }
+                i += 1;
+                continue;
+            }
+        }
+        let base = pairs.len();
+        bt(&mut t, d, i, limit, p.depth, Some(&mut pairs));
+        // Extra 2D distances.
+        for &ed in p.extra.iter() {
+            if ed == 0 || ed > i || ed >= WSIZE {
+                continue;
+            }
+            if d[i] != d[i - ed] {
+                continue;
+            }
+            let l = match_len(d, i - ed, i, 0, limit);
+            if l < 3 {
+                continue;
+            }
+            // Skip when the tree already gave this distance with this length or longer.
+            let mut dup = false;
+            for &q in &pairs[base..] {
+                if pdist(q) == ed && plen(q) >= l {
+                    dup = true;
+                    break;
+                }
+            }
+            if !dup {
+                pairs.push(pack(l, ed) | F_SPECIAL);
+            }
+        }
+        offsets.push(pairs.len() as u32);
+        i += 1;
+    }
+    Matches { offsets, pairs }
+}

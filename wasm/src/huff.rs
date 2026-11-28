@@ -1,0 +1,228 @@
+// Huffman code lengths (length-limited, by package-merge), canonical codes, and the dynamic block header of deflate.
+
+/// Code lengths for `freqs`, none longer than `maxbits`, written to `out` (0 for an unused symbol). Optimal for the
+/// limit (package-merge). A single used symbol gets length 1.
+pub fn lengths(freqs: &[u32], maxbits: usize, out: &mut [u8]) {
+    for o in out.iter_mut() {
+        *o = 0;
+    }
+    let mut leaves: Vec<(u64, u16)> = Vec::with_capacity(freqs.len());
+    for (s, &f) in freqs.iter().enumerate() {
+        if f > 0 {
+            leaves.push((f as u64, s as u16));
+        }
+    }
+    let n = leaves.len();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        out[leaves[0].1 as usize] = 1;
+        return;
+    }
+    leaves.sort_unstable();
+    if n == 2 {
+        out[leaves[0].1 as usize] = 1;
+        out[leaves[1].1 as usize] = 1;
+        return;
+    }
+    // lists[k]: weights of level k's merged list, and whether each item is a leaf.
+    let mut prev_w: Vec<u64> = leaves.iter().map(|l| l.0).collect();
+    let mut prev_leaf: Vec<bool> = vec![true; n];
+    let mut levels_leaf: Vec<Vec<bool>> = Vec::with_capacity(maxbits);
+    levels_leaf.push(prev_leaf.clone());
+    for _ in 1..maxbits {
+        let packages = prev_w.len() / 2;
+        let mut w = Vec::with_capacity(n + packages);
+        let mut lf = Vec::with_capacity(n + packages);
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < n || j < packages {
+            let take_leaf = if j >= packages {
+                true
+            } else if i >= n {
+                false
+            } else {
+                leaves[i].0 <= prev_w[2 * j] + prev_w[2 * j + 1]
+            };
+            if take_leaf {
+                w.push(leaves[i].0);
+                lf.push(true);
+                i += 1;
+            } else {
+                w.push(prev_w[2 * j] + prev_w[2 * j + 1]);
+                lf.push(false);
+                j += 1;
+            }
+        }
+        prev_w = w;
+        prev_leaf = lf;
+        levels_leaf.push(prev_leaf.clone());
+    }
+    // Walk down from the top level: the first m items there, m = 2n - 2.
+    let mut m = 2 * n - 2;
+    let mut counts = vec![0u8; n];
+    for k in (0..maxbits).rev() {
+        let lf = &levels_leaf[k];
+        let mut leaves_taken = 0usize;
+        let mut packs = 0usize;
+        for t in 0..m.min(lf.len()) {
+            if lf[t] {
+                leaves_taken += 1;
+            } else {
+                packs += 1;
+            }
+        }
+        for c in counts.iter_mut().take(leaves_taken) {
+            *c += 1;
+        }
+        m = 2 * packs;
+        if m == 0 {
+            break;
+        }
+    }
+    for (i, l) in leaves.iter().enumerate() {
+        out[l.1 as usize] = counts[i];
+    }
+}
+
+/// Canonical codes (bit-reversed, ready to write LSB first) for `lens`.
+pub fn codes(lens: &[u8], out: &mut [u16]) {
+    let mut bl_count = [0u16; 16];
+    for &l in lens {
+        bl_count[l as usize] += 1;
+    }
+    bl_count[0] = 0;
+    let mut next = [0u16; 16];
+    let mut code = 0u16;
+    for bits in 1..16 {
+        code = (code + bl_count[bits - 1]) << 1;
+        next[bits] = code;
+    }
+    for (s, &l) in lens.iter().enumerate() {
+        if l != 0 {
+            let c = next[l as usize];
+            next[l as usize] += 1;
+            // reverse l bits
+            let mut r = 0u16;
+            for b in 0..l {
+                r |= ((c >> b) & 1) << (l - 1 - b);
+            }
+            out[s] = r;
+        } else {
+            out[s] = 0;
+        }
+    }
+}
+
+pub const CL_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+/// A dynamic header's encoding: the run-length tokens of the concatenated lengths (symbol, extra value) and the code
+/// length code's lengths, with HLIT, HDIST and HCLEN.
+pub struct Header {
+    pub hlit: usize,
+    pub hdist: usize,
+    pub hclen: usize,
+    pub tokens: Vec<(u8, u8)>,
+    pub cl_lens: [u8; 19],
+    pub bits: u64,
+}
+
+fn rle_tokens(lens: &[u8], use16: bool, use17: bool, use18: bool, tokens: &mut Vec<(u8, u8)>) {
+    tokens.clear();
+    let n = lens.len();
+    let mut i = 0;
+    while i < n {
+        let v = lens[i];
+        let mut run = 1;
+        while i + run < n && lens[i + run] == v {
+            run += 1;
+        }
+        let mut left = run;
+        if v == 0 && (use17 || use18) {
+            while left >= 3 {
+                if use18 && left >= 11 {
+                    let r = left.min(138);
+                    tokens.push((18, (r - 11) as u8));
+                    left -= r;
+                } else if use17 && left >= 3 {
+                    let r = left.min(10);
+                    tokens.push((17, (r - 3) as u8));
+                    left -= r;
+                } else if use18 && left >= 11 {
+                    unreachable!()
+                } else {
+                    break;
+                }
+            }
+            for _ in 0..left {
+                tokens.push((0, 0));
+            }
+        } else if use16 && left >= 4 {
+            tokens.push((v, 0));
+            left -= 1;
+            while left >= 3 {
+                let r = left.min(6);
+                tokens.push((16, (r - 3) as u8));
+                left -= r;
+            }
+            for _ in 0..left {
+                tokens.push((v, 0));
+            }
+        } else {
+            for _ in 0..left {
+                tokens.push((v, 0));
+            }
+        }
+        i += run;
+    }
+}
+
+/// The smallest dynamic header for the given litlen (at least 257 entries meaningful) and dist lengths.
+pub fn header(ll: &[u8], dl: &[u8]) -> Header {
+    let mut hlit = 286;
+    while hlit > 257 && ll[hlit - 1] == 0 {
+        hlit -= 1;
+    }
+    let mut hdist = 30;
+    while hdist > 1 && dl[hdist - 1] == 0 {
+        hdist -= 1;
+    }
+    let mut all = Vec::with_capacity(hlit + hdist);
+    all.extend_from_slice(&ll[..hlit]);
+    all.extend_from_slice(&dl[..hdist]);
+    let mut best: Option<Header> = None;
+    let mut tokens = Vec::with_capacity(all.len());
+    for combo in 0..8 {
+        let (u16_, u17, u18) = (combo & 1 != 0, combo & 2 != 0, combo & 4 != 0);
+        rle_tokens(&all, u16_, u17, u18, &mut tokens);
+        let mut freqs = [0u32; 19];
+        for &(s, _) in tokens.iter() {
+            freqs[s as usize] += 1;
+        }
+        let mut cl = [0u8; 19];
+        lengths(&freqs, 7, &mut cl);
+        let mut hclen = 19;
+        while hclen > 4 && cl[CL_ORDER[hclen - 1]] == 0 {
+            hclen -= 1;
+        }
+        let mut bits: u64 = 14 + 3 * hclen as u64;
+        for &(s, _) in tokens.iter() {
+            bits += cl[s as usize] as u64;
+            bits += match s {
+                16 => 2,
+                17 => 3,
+                18 => 7,
+                _ => 0,
+            };
+        }
+        if best.as_ref().map_or(true, |b| bits < b.bits) {
+            best = Some(Header { hlit, hdist, hclen, tokens: tokens.clone(), cl_lens: cl, bits });
+        }
+    }
+    best.unwrap()
+}
+
+/// Bits of the header alone (cheaper path when only the size is needed).
+pub fn header_bits(ll: &[u8], dl: &[u8]) -> u64 {
+    header(ll, dl).bits
+}

@@ -1,0 +1,655 @@
+// Deflate by optimal parsing: matches found once (lz.rs), then a shortest-path pass over every position under a bit
+// cost model, the model re-estimated from the previous pass's symbols, iterated; the stream split into blocks where
+// their symbol statistics differ, each block parsed again under its own model, and written with its own optimal
+// length-limited Huffman codes and the smallest run-length coded header.
+
+use crate::huff;
+use crate::lz::{self, Matches, F_EXACT, F_SPECIAL};
+
+/// One deflate symbol: a literal (dist 0, litlen = byte) or a match (litlen = length 3..258, dist 1..32768).
+#[derive(Clone, Copy, Default)]
+pub struct Sym {
+    pub litlen: u16,
+    pub dist: u16,
+}
+
+pub struct Tables {
+    pub len_sym: [u16; 259],
+    pub len_extra: [u8; 259],
+    pub len_base: [u16; 29],
+    pub len_ebits: [u8; 29],
+    pub dist_base: [u16; 30],
+    pub dist_ebits: [u8; 30],
+}
+
+pub const T: Tables = {
+    let len_base: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+    let len_ebits: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+    let dist_base: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+    let dist_ebits: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+    let mut len_sym = [0u16; 259];
+    let mut len_extra = [0u8; 259];
+    let mut l = 3;
+    while l <= 258 {
+        let mut c = 28;
+        while len_base[c] as usize > l {
+            c -= 1;
+        }
+        len_sym[l] = 257 + c as u16;
+        len_extra[l] = len_ebits[c];
+        l += 1;
+    }
+    Tables { len_sym, len_extra, len_base, len_ebits, dist_base, dist_ebits }
+};
+
+#[inline(always)]
+pub fn dist_code(d: usize) -> usize {
+    if d <= 4 {
+        d - 1
+    } else {
+        let d1 = (d - 1) as u32;
+        let hb = 31 - d1.leading_zeros(); // highest bit
+        ((hb as usize) << 1) | ((d1 >> (hb - 1)) & 1) as usize
+    }
+}
+
+/// Per-symbol bit costs.
+pub struct Model {
+    pub lit: [f32; 256],
+    pub len: [f32; 259],
+    pub dist: [f32; 30],
+}
+
+impl Model {
+    /// Costs from symbol counts (entropy, a zero count priced as one).
+    pub fn from_counts(ll: &[u32; 286], dc: &[u32; 30]) -> Model {
+        let mut m = Model { lit: [0.0; 256], len: [0.0; 259], dist: [0.0; 30] };
+        let tl: u32 = ll.iter().sum();
+        let td: u32 = dc.iter().sum();
+        let lt = (tl.max(1) as f64).log2();
+        let ld = (td.max(1) as f64).log2();
+        let mut llc = [0f32; 286];
+        for s in 0..286 {
+            llc[s] = if ll[s] == 0 { (lt + 1.0) as f32 } else { (lt - (ll[s] as f64).log2()) as f32 };
+        }
+        for s in 0..256 {
+            m.lit[s] = llc[s];
+        }
+        for l in 3..259 {
+            m.len[l] = llc[T.len_sym[l] as usize] + T.len_extra[l] as f32;
+        }
+        for c in 0..30 {
+            let b = if dc[c] == 0 { (ld + 1.0) as f32 } else { (ld - (dc[c] as f64).log2()) as f32 };
+            m.dist[c] = b + T.dist_ebits[c] as f32;
+        }
+        m
+    }
+
+    /// Costs of the fixed Huffman code.
+    pub fn fixed() -> Model {
+        let mut m = Model { lit: [0.0; 256], len: [0.0; 259], dist: [0.0; 30] };
+        for s in 0..256 {
+            m.lit[s] = if s < 144 { 8.0 } else { 9.0 };
+        }
+        for l in 3..259 {
+            let s = T.len_sym[l] as usize;
+            m.len[l] = (if s < 280 { 7.0 } else { 8.0 }) + T.len_extra[l] as f32;
+        }
+        for c in 0..30 {
+            m.dist[c] = 5.0 + T.dist_ebits[c] as f32;
+        }
+        m
+    }
+}
+
+pub fn counts(syms: &[Sym]) -> ([u32; 286], [u32; 30]) {
+    let mut ll = [0u32; 286];
+    let mut dc = [0u32; 30];
+    for s in syms {
+        if s.dist == 0 {
+            ll[s.litlen as usize] += 1;
+        } else {
+            ll[T.len_sym[s.litlen as usize] as usize] += 1;
+            dc[dist_code(s.dist as usize)] += 1;
+        }
+    }
+    ll[256] += 1;
+    (ll, dc)
+}
+
+/// Relax a run of lengths at one distance: cost[j] = min(cost[j], dc + lens[j]), back[j] = base + (j << 16) where
+/// it improves. Written without branches so it vectorises.
+#[inline(always)]
+fn relax(cost: &mut [f32], back: &mut [u32], lens: &[f32], dc: f32, base: u32) {
+    let n = cost.len().min(back.len()).min(lens.len());
+    let (cost, back, lens) = (&mut cost[..n], &mut back[..n], &lens[..n]);
+    for j in 0..n {
+        let t = dc + lens[j];
+        let m = t < cost[j];
+        cost[j] = if m { t } else { cost[j] };
+        back[j] = if m { base + ((j as u32) << 16) } else { back[j] };
+    }
+}
+
+/// Shortest path over data[s..e) under `model`, matches from `m` (whose position 0 is `mstart`).
+pub fn parse(d: &[u8], m: &Matches, mstart: usize, s: usize, e: usize, model: &Model, cost: &mut Vec<f32>, back: &mut Vec<u32>, out: &mut Vec<Sym>) {
+    let n = e - s;
+    cost.clear();
+    cost.resize(n + 1, f32::INFINITY);
+    back.clear();
+    back.resize(n + 1, 0);
+    cost[0] = 0.0;
+    for k in 0..n {
+        let c = cost[k];
+        let i = s + k;
+        let lc = c + model.lit[d[i] as usize];
+        if lc < cost[k + 1] {
+            cost[k + 1] = lc;
+            back[k + 1] = 0;
+        }
+        let rem = n - k;
+        if rem < 3 {
+            continue;
+        }
+        let a = m.offsets[i - mstart] as usize;
+        let b = m.offsets[i - mstart + 1] as usize;
+        let mut prev = 2usize;
+        for q in a..b {
+            let p = m.pairs[q];
+            let full = lz::plen(p);
+            let dist = lz::pdist(p);
+            let dc = c + model.dist[dist_code(dist)];
+            let len = full.min(rem);
+            if p & F_EXACT != 0 && len == full {
+                let t = dc + model.len[len];
+                if t < cost[k + len] {
+                    cost[k + len] = t;
+                    back[k + len] = lz::pack(len, dist);
+                }
+                continue;
+            }
+            let lo = if p & (F_SPECIAL | F_EXACT) != 0 { 3 } else { prev + 1 };
+            if p & (F_SPECIAL | F_EXACT) == 0 {
+                prev = full;
+            }
+            if lo > len {
+                continue;
+            }
+            relax(&mut cost[k + lo..=k + len], &mut back[k + lo..=k + len], &model.len[lo..=len], dc, lz::pack(lo, dist));
+        }
+    }
+    // Trace back.
+    let start = out.len();
+    let mut k = n;
+    while k > 0 {
+        let b = back[k];
+        if b == 0 {
+            out.push(Sym { litlen: d[s + k - 1] as u16, dist: 0 });
+            k -= 1;
+        } else {
+            let l = lz::plen(b);
+            out.push(Sym { litlen: l as u16, dist: lz::pdist(b) as u16 });
+            k -= l;
+        }
+    }
+    out[start..].reverse();
+}
+
+/// The bits of one dynamic block of `syms` (header included), with its code lengths.
+pub fn block_bits(syms: &[Sym]) -> u64 {
+    let (ll, dc) = counts(syms);
+    block_bits_counts(&ll, &dc)
+}
+
+pub fn block_bits_counts(ll: &[u32; 286], dc: &[u32; 30]) -> u64 {
+    let mut lll = [0u8; 286];
+    let mut dl = [0u8; 30];
+    huff::lengths(ll, 15, &mut lll);
+    huff::lengths(dc, 15, &mut dl);
+    let mut bits = 3 + huff::header_bits(&lll, &dl);
+    for s in 0..286 {
+        bits += ll[s] as u64 * lll[s] as u64;
+        if s >= 257 {
+            bits += ll[s] as u64 * T.len_ebits[s - 257] as u64;
+        }
+    }
+    for c in 0..30 {
+        bits += dc[c] as u64 * (dl[c] as u64 + T.dist_ebits[c] as u64);
+    }
+    bits.min(fixed_bits_counts(ll, dc))
+}
+
+pub fn fixed_bits_counts(ll: &[u32; 286], dc: &[u32; 30]) -> u64 {
+    let mut bits = 3u64;
+    for s in 0..286 {
+        let l = if s < 144 { 8 } else if s < 256 { 9 } else if s < 280 { 7 } else { 8 };
+        bits += ll[s] as u64 * l;
+        if s >= 257 {
+            bits += ll[s] as u64 * T.len_ebits[s - 257] as u64;
+        }
+    }
+    for c in 0..30 {
+        bits += dc[c] as u64 * (5 + T.dist_ebits[c] as u64);
+    }
+    bits
+}
+
+pub struct BitWriter {
+    pub out: Vec<u8>,
+    acc: u64,
+    n: u32,
+}
+
+impl BitWriter {
+    pub fn new() -> BitWriter {
+        BitWriter { out: Vec::new(), acc: 0, n: 0 }
+    }
+    #[inline(always)]
+    pub fn put(&mut self, v: u32, bits: u32) {
+        self.acc |= (v as u64) << self.n;
+        self.n += bits;
+        while self.n >= 8 {
+            self.out.push(self.acc as u8);
+            self.acc >>= 8;
+            self.n -= 8;
+        }
+    }
+    pub fn finish(&mut self) {
+        if self.n > 0 {
+            self.out.push(self.acc as u8);
+            self.acc = 0;
+            self.n = 0;
+        }
+    }
+}
+
+/// Write one block of `syms` (dynamic or fixed, whichever is smaller).
+pub fn write_block(w: &mut BitWriter, syms: &[Sym], last: bool) {
+    let (ll, dc) = counts(syms);
+    let mut lll = [0u8; 286];
+    let mut dl = [0u8; 30];
+    huff::lengths(&ll, 15, &mut lll);
+    huff::lengths(&dc, 15, &mut dl);
+    // At least one distance code so the header is well formed.
+    if dl.iter().all(|&x| x == 0) {
+        dl[0] = 1;
+    }
+    let hdr = huff::header(&lll, &dl);
+    let mut dyn_bits = 3 + hdr.bits;
+    for s in 0..286 {
+        dyn_bits += ll[s] as u64 * lll[s] as u64;
+    }
+    for c in 0..30 {
+        dyn_bits += dc[c] as u64 * dl[c] as u64;
+    }
+    let fixed = fixed_bits_counts(&ll, &dc);
+    let mut fixed_extra = 0u64;
+    for s in 257..286 {
+        fixed_extra += ll[s] as u64 * T.len_ebits[s - 257] as u64;
+    }
+    for c in 0..30 {
+        fixed_extra += dc[c] as u64 * T.dist_ebits[c] as u64;
+    }
+    let use_fixed = fixed - fixed_extra < dyn_bits;
+    w.put(last as u32, 1);
+    if use_fixed {
+        w.put(1, 2);
+        let mut fl = [0u8; 288];
+        for s in 0..288 {
+            fl[s] = if s < 144 { 8 } else if s < 256 { 9 } else if s < 280 { 7 } else { 8 };
+        }
+        lll.copy_from_slice(&fl[..286]);
+        dl = [5u8; 30];
+    } else {
+        w.put(2, 2);
+        w.put((hdr.hlit - 257) as u32, 5);
+        w.put((hdr.hdist - 1) as u32, 5);
+        w.put((hdr.hclen - 4) as u32, 4);
+        for k in 0..hdr.hclen {
+            w.put(hdr.cl_lens[huff::CL_ORDER[k]] as u32, 3);
+        }
+        let mut clc = [0u16; 19];
+        huff::codes(&hdr.cl_lens, &mut clc);
+        for &(s, x) in hdr.tokens.iter() {
+            w.put(clc[s as usize] as u32, hdr.cl_lens[s as usize] as u32);
+            match s {
+                16 => w.put(x as u32, 2),
+                17 => w.put(x as u32, 3),
+                18 => w.put(x as u32, 7),
+                _ => {}
+            }
+        }
+    }
+    let mut llc = [0u16; 286];
+    let mut dcode = [0u16; 30];
+    huff::codes(&lll, &mut llc);
+    huff::codes(&dl, &mut dcode);
+    for s in syms {
+        if s.dist == 0 {
+            let v = s.litlen as usize;
+            w.put(llc[v] as u32, lll[v] as u32);
+        } else {
+            let l = s.litlen as usize;
+            let ls = T.len_sym[l] as usize;
+            w.put(llc[ls] as u32, lll[ls] as u32);
+            let eb = T.len_extra[l] as u32;
+            if eb > 0 {
+                w.put((l - T.len_base[ls - 257] as usize) as u32, eb);
+            }
+            let d = s.dist as usize;
+            let dcd = dist_code(d);
+            w.put(dcode[dcd] as u32, dl[dcd] as u32);
+            let deb = T.dist_ebits[dcd] as u32;
+            if deb > 0 {
+                w.put((d - T.dist_base[dcd] as usize) as u32, deb);
+            }
+        }
+    }
+    w.put(llc[256] as u32, lll[256] as u32);
+}
+
+/// Settings of one compression.
+#[derive(Clone, Copy)]
+pub struct Params {
+    pub mf: lz::MfParams,
+    /// Iterations of the whole-stream parse before splitting.
+    pub global_iters: u32,
+    /// Iterations of each block's parse after splitting.
+    pub block_iters: u32,
+    /// Candidate split points: every `row` input bytes.
+    pub row: usize,
+    /// Re-split rounds after the per-block parses.
+    pub rounds: u32,
+}
+
+/// Symbol index at which each candidate boundary (input positions multiples of `row`) falls, from the symbol list.
+fn boundaries(syms: &[Sym], row: usize, n: usize) -> (Vec<usize>, Vec<usize>) {
+    // returns (input positions, symbol indices) of candidates where a symbol starts exactly at a multiple of row, or the
+    // first symbol after it.
+    let mut pos_list = vec![0usize];
+    let mut sym_list = vec![0usize];
+    let mut p = 0usize;
+    let mut next = row;
+    for (k, s) in syms.iter().enumerate() {
+        if p >= next && p < n {
+            pos_list.push(p);
+            sym_list.push(k);
+            while next <= p {
+                next += row;
+            }
+        }
+        p += if s.dist == 0 { 1 } else { s.litlen as usize };
+    }
+    pos_list.push(n);
+    sym_list.push(syms.len());
+    (pos_list, sym_list)
+}
+
+struct Prefix {
+    ll: Vec<[u32; 286]>,
+    dc: Vec<[u32; 30]>,
+}
+
+fn range_bits(pf: &Prefix, a: usize, b: usize) -> u64 {
+    let mut ll = [0u32; 286];
+    let mut dc = [0u32; 30];
+    for s in 0..286 {
+        ll[s] = pf.ll[b][s] - pf.ll[a][s];
+    }
+    for s in 0..30 {
+        dc[s] = pf.dc[b][s] - pf.dc[a][s];
+    }
+    ll[256] += 1;
+    block_bits_counts(&ll, &dc)
+}
+
+/// Split the candidate range [a, b) recursively where a split saves bits; pushes chosen cut indices.
+fn split_rec(pf: &Prefix, a: usize, b: usize, whole: u64, cuts: &mut Vec<usize>, depth: u32) {
+    if b - a < 2 || depth > 40 {
+        return;
+    }
+    let mut best = u64::MAX;
+    let mut at = 0;
+    let mut lb = 0;
+    let mut rb = 0;
+    // coarse search then refine
+    let span = b - a;
+    let step = if span > 64 { span / 32 } else { 1 };
+    let mut c = a + 1;
+    while c < b {
+        let l = range_bits(pf, a, c);
+        let r = range_bits(pf, c, b);
+        if l + r < best {
+            best = l + r;
+            at = c;
+            lb = l;
+            rb = r;
+        }
+        c += step;
+    }
+    if step > 1 {
+        let lo = at.saturating_sub(step).max(a + 1);
+        let hi = (at + step).min(b);
+        for c in lo..hi {
+            let l = range_bits(pf, a, c);
+            let r = range_bits(pf, c, b);
+            if l + r < best {
+                best = l + r;
+                at = c;
+                lb = l;
+                rb = r;
+            }
+        }
+    }
+    if best + 8 < whole {
+        split_rec(pf, a, at, lb, cuts, depth + 1);
+        cuts.push(at);
+        split_rec(pf, at, b, rb, cuts, depth + 1);
+    }
+}
+
+/// Block boundaries (input positions) for a symbol list over n input bytes.
+pub fn split(syms: &[Sym], row: usize, n: usize) -> Vec<usize> {
+    let (pos, sidx) = boundaries(syms, row, n);
+    let k = pos.len();
+    let mut pf = Prefix { ll: vec![[0u32; 286]; k], dc: vec![[0u32; 30]; k] };
+    let mut cur_ll = [0u32; 286];
+    let mut cur_dc = [0u32; 30];
+    let mut j = 0;
+    for c in 0..k {
+        while j < sidx[c] {
+            let s = syms[j];
+            if s.dist == 0 {
+                cur_ll[s.litlen as usize] += 1;
+            } else {
+                cur_ll[T.len_sym[s.litlen as usize] as usize] += 1;
+                cur_dc[dist_code(s.dist as usize)] += 1;
+            }
+            j += 1;
+        }
+        pf.ll[c] = cur_ll;
+        pf.dc[c] = cur_dc;
+    }
+    let whole = range_bits(&pf, 0, k - 1);
+    let mut cuts = Vec::new();
+    split_rec(&pf, 0, k - 1, whole, &mut cuts, 0);
+    let mut out = vec![0usize];
+    for c in cuts {
+        out.push(pos[c]);
+    }
+    out.push(n);
+    out
+}
+
+fn total_bits(blocks: &[Vec<Sym>]) -> u64 {
+    blocks.iter().map(|b| block_bits(b)).sum()
+}
+
+/// Compress data[0..n) (the raw filtered image) into a raw deflate stream.
+pub fn deflate(d: &[u8], p: &Params) -> Vec<u8> {
+    write(&deflate_blocks(d, p))
+}
+
+/// Write blocks of symbols as one deflate stream.
+pub fn write(blocks: &[Vec<Sym>]) -> Vec<u8> {
+    let mut w = BitWriter::new();
+    let nb = blocks.len();
+    for (i, b) in blocks.iter().enumerate() {
+        write_block(&mut w, b, i + 1 == nb);
+    }
+    w.finish();
+    w.out
+}
+
+/// Bits each row (of `rowlen` input bytes) costs in the blocks' own codes; a match's bits are shared over the bytes
+/// it covers. Block headers are spread over their blocks' bytes.
+pub fn row_bits(blocks: &[Vec<Sym>], rowlen: usize, nrows: usize) -> Vec<f64> {
+    let mut out = vec![0f64; nrows];
+    let mut pos = 0usize;
+    for b in blocks {
+        let (ll, dc) = counts(b);
+        let mut lll = [0u8; 286];
+        let mut dl = [0u8; 30];
+        huff::lengths(&ll, 15, &mut lll);
+        huff::lengths(&dc, 15, &mut dl);
+        let hdr = huff::header_bits(&lll, &dl) as f64;
+        let blen: usize = b.iter().map(|s| if s.dist == 0 { 1 } else { s.litlen as usize }).sum();
+        let per = hdr / blen.max(1) as f64;
+        for s in b {
+            let (len, bits) = if s.dist == 0 {
+                (1usize, lll[s.litlen as usize] as f64)
+            } else {
+                let l = s.litlen as usize;
+                let ls = T.len_sym[l] as usize;
+                let dcd = dist_code(s.dist as usize);
+                (l, (lll[ls] + T.len_extra[l] + dl[dcd] + T.dist_ebits[dcd]) as f64)
+            };
+            let per_byte = bits / len as f64 + per;
+            let mut q = pos;
+            let end = pos + len;
+            while q < end {
+                let r = q / rowlen;
+                let row_end = ((r + 1) * rowlen).min(end);
+                out[r.min(nrows - 1)] += per_byte * (row_end - q) as f64;
+                q = row_end;
+            }
+            pos = end;
+        }
+    }
+    out
+}
+
+pub fn deflate_blocks(d: &[u8], p: &Params) -> Vec<Vec<Sym>> {
+    let n = d.len();
+    let m = lz::find(d, 0, n, &p.mf);
+    crate::dbg(30, m.pairs.len() as u32, n as u32);
+    let mut cost = Vec::new();
+    let mut back = Vec::new();
+    // Whole-stream passes, the first priced by a quick lazy parse's statistics.
+    let mut model = {
+        let mut e = crate::est::Est::new();
+        e.parse(d, [p.mf.extra[0], p.mf.extra[1]], 16);
+        let (ll, dc) = counts(&e.syms);
+        Model::from_counts(&ll, &dc)
+    };
+    let mut syms: Vec<Sym> = Vec::new();
+    let mut best_syms: Vec<Sym> = Vec::new();
+    let mut best_bits = u64::MAX;
+    for _ in 0..p.global_iters.max(1) {
+        syms.clear();
+        parse(d, &m, 0, 0, n, &model, &mut cost, &mut back, &mut syms);
+        let b = block_bits(&syms);
+        crate::dbg(10, b as u32 / 8, syms.len() as u32);
+        if b < best_bits {
+            best_bits = b;
+            best_syms = syms.clone();
+        }
+        let (ll, dc) = counts(&syms);
+        model = Model::from_counts(&ll, &dc);
+    }
+    let mut syms = best_syms;
+    let mut blocks_out: Vec<Vec<Sym>> = Vec::new();
+    let mut cuts = split(&syms, p.row, n);
+    crate::dbg(12, cuts.len() as u32 - 1, {
+        let mut t = 0u64;
+        let mut pos = 0usize;
+        let mut bi = 0usize;
+        let mut st = 0usize;
+        for (k, s) in syms.iter().enumerate() {
+            if pos >= cuts[bi + 1] && bi + 2 < cuts.len() {
+                t += block_bits(&syms[st..k]);
+                st = k;
+                bi += 1;
+            }
+            pos += if s.dist == 0 { 1 } else { s.litlen as usize };
+        }
+        t += block_bits(&syms[st..]);
+        (t / 8) as u32
+    });
+    for round in 0..p.rounds.max(1) {
+        let mut blocks: Vec<Vec<Sym>> = Vec::new();
+        // symbols of each block from the current parse (cut at boundaries; a boundary always falls on a symbol start
+        // because split() takes positions where symbols start).
+        let mut bi = 0;
+        let mut pos = 0usize;
+        let mut cur: Vec<Sym> = Vec::new();
+        for s in syms.iter() {
+            if pos >= cuts[bi + 1] && bi + 2 < cuts.len() {
+                blocks.push(std::mem::take(&mut cur));
+                bi += 1;
+            }
+            cur.push(*s);
+            pos += if s.dist == 0 { 1 } else { s.litlen as usize };
+        }
+        blocks.push(cur);
+        while blocks.len() < cuts.len() - 1 {
+            blocks.push(Vec::new());
+        }
+        // Per-block iterations.
+        for (bi, blk) in blocks.iter_mut().enumerate() {
+            let (bs, be) = (cuts[bi], cuts[bi + 1]);
+            let mut best = block_bits(blk);
+            let mut cand = Vec::new();
+            let mut last: Vec<Sym> = blk.clone();
+            let mut misses = 0;
+            for _ in 0..p.block_iters {
+                let (mut ll, mut dc) = counts(&last);
+                if misses > 0 {
+                    // blend with the best so far when the last pass did not improve
+                    let (bl, bd) = counts(blk);
+                    for i in 0..286 {
+                        ll[i] += bl[i];
+                    }
+                    for i in 0..30 {
+                        dc[i] += bd[i];
+                    }
+                }
+                let model = Model::from_counts(&ll, &dc);
+                cand.clear();
+                parse(d, &m, 0, bs, be, &model, &mut cost, &mut back, &mut cand);
+                let b = block_bits(&cand);
+                if b < best {
+                    best = b;
+                    blk.clone_from(&cand);
+                    misses = 0;
+                } else {
+                    misses += 1;
+                    if misses > 2 {
+                        break;
+                    }
+                }
+                std::mem::swap(&mut last, &mut cand);
+            }
+        }
+        let tb = total_bits(&blocks);
+        crate::dbg(11, tb as u32 / 8, blocks.len() as u32);
+        if blocks_out.is_empty() || tb < total_bits(&blocks_out) {
+            blocks_out = blocks;
+        }
+        if round + 1 < p.rounds {
+            syms = blocks_out.concat();
+            cuts = split(&syms, p.row, n);
+        }
+    }
+    blocks_out
+}
