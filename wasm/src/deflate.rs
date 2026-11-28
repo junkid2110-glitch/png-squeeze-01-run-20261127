@@ -147,6 +147,7 @@ pub static mut BASINS: u32 = 1;
 pub static mut SPLIT_DP: u32 = 0;
 pub static mut NO_FIXED: u32 = 0;
 pub static mut SPLIT_GRAN: u32 = 1;
+pub static mut RLE_HUFF: u32 = 0;
 pub static mut ZERO_PEN10: u32 = 10;
 pub static mut EXACT_TAIL: u32 = 0;
 
@@ -199,61 +200,46 @@ pub fn parse(d: &[u8], m: &Matches, mstart: usize, s: usize, e: usize, model: &M
         }
         // Candidates (length, cost of the distance, distance): every length up to a candidate's own is valid at its
         // distance, so each length takes the cheapest distance among the candidates at least that long.
-        let mut cand: [(usize, f32, usize); 48] = [(0, 0.0, 0); 48];
-        let mut nc = 0usize;
-        for q in a..b {
-            let p = m.pairs[q];
-            let full = lz::plen(p);
-            let dist = lz::pdist(p);
-            let len = full.min(rem);
-            if p & F_EXACT != 0 && len == full {
-                let t = c + model.dist[dist_code(dist)] + model.len[len];
-                if t < cost[k + len] {
-                    cost[k + len] = t;
-                    back[k + len] = lz::pack(len, dist);
+        // Matches come longest first, each tagged with its distance code (lz::finish). Every length up to a match's
+        // own is valid at its distance, so each length takes the cheapest distance among the matches that reach it.
+        let p0 = m.pairs[a];
+        if p0 & F_EXACT != 0 {
+            for q in a..b {
+                let p = m.pairs[q];
+                let len = lz::plen(p);
+                if len <= rem {
+                    let t = c + model.dist[lz::pcode(p)] + model.len[len];
+                    if t < cost[k + len] {
+                        cost[k + len] = t;
+                        back[k + len] = lz::pack(len, lz::pdist(p));
+                    }
                 }
-                continue;
             }
-            if nc < 48 {
-                cand[nc] = (len, model.dist[dist_code(dist)], dist);
-                nc += 1;
-            }
-        }
-        if nc == 0 {
             continue;
-        }
-        // sort by length, longest first (few entries: insertion sort)
-        for x in 1..nc {
-            let mut y = x;
-            while y > 0 && cand[y - 1].0 < cand[y].0 {
-                cand.swap(y - 1, y);
-                y -= 1;
-            }
         }
         let mut best_dc = f32::INFINITY;
         let mut best_d = 0usize;
-        let mut x = 0usize;
-        let mut hi = cand[0].0;
-        while x < nc {
-            let l_here = cand[x].0;
-            // fold in every candidate of this length
-            while x < nc && cand[x].0 == l_here {
-                if cand[x].1 < best_dc || (cand[x].1 == best_dc && cand[x].2 < best_d) {
-                    best_dc = cand[x].1;
-                    best_d = cand[x].2;
+        let mut q = a;
+        let mut hi = lz::plen(p0).min(rem);
+        while q < b {
+            let l_here = lz::plen(m.pairs[q]).min(rem);
+            while q < b && lz::plen(m.pairs[q]).min(rem) == l_here {
+                let p = m.pairs[q];
+                let dc = model.dist[lz::pcode(p)];
+                if dc < best_dc {
+                    best_dc = dc;
+                    best_d = lz::pdist(p);
                 }
-                x += 1;
+                q += 1;
             }
-            let lo = if x < nc { cand[x].0 + 1 } else { 3 };
-            let lo = lo.max(3);
+            let lo = if q < b { lz::plen(m.pairs[q]).min(rem) + 1 } else { 3 }.max(3);
             if lo <= hi {
-                unsafe { RELAX += (hi + 1 - lo) as u64; }
                 relax(&mut cost[k + lo..=k + hi], &mut back[k + lo..=k + hi], &model.len[lo..=hi], c + best_dc, lz::pack(lo, best_d));
             }
-            hi = lo - 1;
-            if hi < 3 {
+            if lo <= 3 {
                 break;
             }
+            hi = lo - 1;
         }
     }
     // Trace back.
@@ -279,7 +265,67 @@ pub fn block_bits(syms: &[Sym]) -> u64 {
     block_bits_counts(&ll, &dc)
 }
 
+/// Code lengths for a block's counts: plain optimal lengths, or lengths of run-friendly smoothed counts when those
+/// make header plus data smaller. Returns the lengths and the dynamic block's bits (header included, 3-bit block
+/// header included, extra bits included).
+pub fn choose_lengths(ll: &[u32; 286], dc: &[u32; 30]) -> ([u8; 286], [u8; 30], u64) {
+    let data_bits = |lll: &[u8; 286], dl: &[u8; 30]| -> u64 {
+        let mut bits = 0u64;
+        for s in 0..286 {
+            bits += ll[s] as u64 * lll[s] as u64;
+            if s >= 257 {
+                bits += ll[s] as u64 * T.len_ebits[s - 257] as u64;
+            }
+        }
+        for c in 0..30 {
+            bits += dc[c] as u64 * (dl[c] as u64 + T.dist_ebits[c] as u64);
+        }
+        bits
+    };
+    let mut lll = [0u8; 286];
+    let mut dl = [0u8; 30];
+    huff::lengths(ll, 15, &mut lll);
+    huff::lengths(dc, 15, &mut dl);
+    if dl.iter().all(|&x| x == 0) {
+        dl[0] = 1;
+    }
+    let best = 3 + huff::header_bits(&lll, &dl) + data_bits(&lll, &dl);
+    if unsafe { RLE_HUFF } == 0 {
+        return (lll, dl, best);
+    }
+    let rl = huff::rle_friendly(ll);
+    let rd = huff::rle_friendly(dc);
+    let mut l2 = [0u8; 286];
+    let mut d2 = [0u8; 30];
+    huff::lengths(&rl, 15, &mut l2);
+    huff::lengths(&rd, 15, &mut d2);
+    // every used symbol must keep a code
+    for s in 0..286 {
+        if ll[s] > 0 && l2[s] == 0 {
+            return (lll, dl, best);
+        }
+    }
+    for s in 0..30 {
+        if dc[s] > 0 && d2[s] == 0 {
+            return (lll, dl, best);
+        }
+    }
+    if d2.iter().all(|&x| x == 0) {
+        d2[0] = 1;
+    }
+    let alt = 3 + huff::header_bits(&l2, &d2) + data_bits(&l2, &d2);
+    if alt < best {
+        (l2, d2, alt)
+    } else {
+        (lll, dl, best)
+    }
+}
+
 pub fn block_bits_counts(ll: &[u32; 286], dc: &[u32; 30]) -> u64 {
+    if unsafe { RLE_HUFF } != 0 {
+        let (_, _, b) = choose_lengths(ll, dc);
+        return b.min(fixed_bits_counts(ll, dc));
+    }
     let mut lll = [0u8; 286];
     let mut dl = [0u8; 30];
     huff::lengths(ll, 15, &mut lll);
@@ -344,14 +390,7 @@ impl BitWriter {
 /// Write one block of `syms` (dynamic or fixed, whichever is smaller).
 pub fn write_block(w: &mut BitWriter, syms: &[Sym], last: bool) {
     let (ll, dc) = counts(syms);
-    let mut lll = [0u8; 286];
-    let mut dl = [0u8; 30];
-    huff::lengths(&ll, 15, &mut lll);
-    huff::lengths(&dc, 15, &mut dl);
-    // At least one distance code so the header is well formed.
-    if dl.iter().all(|&x| x == 0) {
-        dl[0] = 1;
-    }
+    let (mut lll, mut dl, _) = choose_lengths(&ll, &dc);
     let hdr = huff::header(&lll, &dl);
     unsafe { HDR_BITS += hdr.bits; }
     let mut dyn_bits = 3 + hdr.bits;

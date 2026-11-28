@@ -331,3 +331,67 @@ pub fn header_bits_one(ll: &[u8], dl: &[u8]) -> u64 {
     }
     bits
 }
+
+/// Counts smoothed so their Huffman lengths come in runs the header's run-length codes write cheaply (zopfli's
+/// idea): stretches of similar counts are set to their mean, long runs of equal counts are left alone.
+pub fn rle_friendly(counts: &[u32]) -> Vec<u32> {
+    let mut c = counts.to_vec();
+    let mut length = c.len();
+    while length > 0 && c[length - 1] == 0 {
+        length -= 1;
+    }
+    if length == 0 {
+        return c;
+    }
+    let mut good = vec![false; length];
+    let mut symbol = c[0];
+    let mut stride = 0usize;
+    for i in 0..=length {
+        if i == length || c[i] != symbol {
+            if (symbol == 0 && stride >= 5) || (symbol != 0 && stride >= 7) {
+                for k in 0..stride {
+                    good[i - k - 1] = true;
+                }
+            }
+            stride = 1;
+            if i != length {
+                symbol = c[i];
+            }
+        } else {
+            stride += 1;
+        }
+    }
+    let mut stride = 0usize;
+    let mut limit = c[0] as i64;
+    let mut sum = 0u64;
+    for i in 0..=length {
+        if i == length || good[i] || (c[i] as i64 - limit).abs() >= 4 {
+            if stride >= 4 || (stride >= 3 && sum == 0) {
+                let mut count = ((sum + stride as u64 / 2) / stride as u64) as u32;
+                if count < 1 {
+                    count = 1;
+                }
+                if sum == 0 {
+                    count = 0;
+                }
+                for k in 0..stride {
+                    c[i - k - 1] = count;
+                }
+            }
+            stride = 0;
+            sum = 0;
+            if i + 3 < length {
+                limit = (c[i] as i64 + c[i + 1] as i64 + c[i + 2] as i64 + c[i + 3] as i64 + 2) / 4;
+            } else if i < length {
+                limit = c[i] as i64;
+            } else {
+                limit = 0;
+            }
+        }
+        stride += 1;
+        if i != length {
+            sum += c[i] as u64;
+        }
+    }
+    c
+}

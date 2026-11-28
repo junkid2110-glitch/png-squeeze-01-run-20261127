@@ -48,7 +48,7 @@ static mut PARAMS: [u32; 24] = [
     0,   // 20: palette forms for grey images too
     16,  // 21: row-cost chain depth
     0,   // 22: exact-Up plans
-    0,
+    1,   // 23: run-friendly Huffman lengths
 ];
 
 /// The heaviest form's estimate of the image being compressed (bytes).
@@ -400,10 +400,11 @@ pub extern "C" fn compress(ptr: *const u8, w: u32, h: u32, effort: u32) -> u32 {
     unsafe {
         deflate::PATIENCE = param(4);
         deflate::KICKS = param(8);
-        deflate::BASINS = param(10).max(1);
+        deflate::BASINS = if heavy { 1 } else { param(10).max(1) };
         deflate::SPLIT_DP = param(11);
         deflate::NO_FIXED = param(14);
         deflate::EXACT_TAIL = param(16);
+        deflate::RLE_HUFF = param(23);
     }
     if effort == 150 {
         // experiment: recombine the top two plans of one form by their rows' exact costs
@@ -446,7 +447,20 @@ pub extern "C" fn compress(ptr: *const u8, w: u32, h: u32, effort: u32) -> u32 {
             row: stride,
             rounds: if heavy { 1 } else { param(5) },
         };
-        let d = deflate::deflate(&raw, &fin);
+        let blocks = deflate::deflate_blocks(&raw, &fin);
+        if effort == 7 {
+            let rb = deflate::row_bits(&blocks, stride, hu);
+            for band in 0..hu / 40 {
+                let v: f64 = rb[band * 40..band * 40 + 40].iter().sum();
+                let fl: Vec<u8> = c.plan[band * 40..band * 40 + 40].to_vec();
+                let mut hist = [0u32; 5];
+                for x in fl {
+                    hist[x as usize] += 1;
+                }
+                dbg(80 + band as u32, (v / 8.0) as u32, hist[0] * 10000 + hist[2] * 100 + hist[4]);
+            }
+        }
+        let d = deflate::write(&blocks);
         let z = png::zlib_wrap(&d, &raw);
         let out = png::png(w, h, f, &z);
         dbg(3, c.id, out.len() as u32);
@@ -465,7 +479,7 @@ pub extern "C" fn compress(ptr: *const u8, w: u32, h: u32, effort: u32) -> u32 {
 /// Test hook: raw deflate of a buffer with explicit settings (for local checks only).
 #[no_mangle]
 pub extern "C" fn deflate_raw(ptr: *const u8, n: u32, depth: u32, giters: u32, biters: u32, rounds: u32, stride: u32, bpp: u32, deep: u32) -> u32 {
-    unsafe { deflate::PATIENCE = giters / 10 % 10; deflate::KICKS = giters / 100 % 10; deflate::BASINS = 1 + giters / 1000 % 10; deflate::SPLIT_DP = giters / 10000 % 10000; deflate::ZERO_PEN10 = 10 + bpp / 100 % 100; deflate::EXACT_TAIL = giters / 100000000; deflate::SPLIT_GRAN = 1 + bpp / 10000; }
+    unsafe { deflate::PATIENCE = giters / 10 % 10; deflate::KICKS = giters / 100 % 10; deflate::BASINS = 1 + giters / 1000 % 10; deflate::SPLIT_DP = giters / 10000 % 10000; deflate::ZERO_PEN10 = 10 + bpp / 100 % 100; deflate::EXACT_TAIL = giters / 100000000; deflate::SPLIT_GRAN = 1 + bpp / 10000 % 10; deflate::RLE_HUFF = bpp / 100000; }
     let giters = giters % 10;
     let d = unsafe { std::slice::from_raw_parts(ptr, n as usize) };
     let bpp = bpp % 100;

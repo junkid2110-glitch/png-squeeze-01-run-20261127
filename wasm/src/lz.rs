@@ -132,6 +132,28 @@ fn bt(t: &mut Tree, d: &[u8], pos: usize, limit: usize, depth: u32, out: Option<
     (best, best_dist)
 }
 
+/// Order a position's matches longest first (nearest first among equals) and tag each with its distance code
+/// (bits 25..30), so the parser needs neither a sort nor the code lookup.
+#[inline(always)]
+fn finish(pairs: &mut Vec<u32>, base: usize) {
+    let s = &mut pairs[base..];
+    for x in 1..s.len() {
+        let mut y = x;
+        while y > 0 && (plen(s[y - 1]), u32::MAX - pdist(s[y - 1]) as u32) < (plen(s[y]), u32::MAX - pdist(s[y]) as u32) {
+            s.swap(y - 1, y);
+            y -= 1;
+        }
+    }
+    for q in s.iter_mut() {
+        *q = (*q & !(31 << 25)) | ((crate::deflate::dist_code(pdist(*q)) as u32) << 25);
+    }
+}
+
+#[inline(always)]
+pub fn pcode(p: u32) -> usize {
+    ((p >> 25) & 31) as usize
+}
+
 /// Settings of the match finder.
 #[derive(Clone, Copy)]
 pub struct MfParams {
@@ -205,11 +227,13 @@ pub fn find(d: &[u8], start: usize, end: usize, p: &MfParams) -> Matches {
                 }
             }
             if deep {
+                let b0 = pairs.len();
                 for (q, r) in runs.iter().enumerate() {
                     if r[k] as usize >= MAX_LEN {
                         pairs.push(pack(MAX_LEN, dd[q]) | F_EXACT);
                     }
                 }
+                finish(&mut pairs, b0);
                 offsets.push(pairs.len() as u32);
                 if p.deep_insert {
                     bt(&mut t, d, i, limit, p.depth, None, None);
@@ -270,6 +294,7 @@ pub fn find(d: &[u8], start: usize, end: usize, p: &MfParams) -> Matches {
                 pairs.push(pack(l, ed) | F_SPECIAL);
             }
         }
+        finish(&mut pairs, base);
         offsets.push(pairs.len() as u32);
         i += 1;
     }
