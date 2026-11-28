@@ -23,6 +23,27 @@ pub(crate) fn dbg(tag: u32, a: u32, b: u32) {
 
 static mut RESULT: Vec<u8> = Vec::new();
 
+/// Tunables (defaults used by the entry; the local bench may override them with set_param).
+static mut PARAMS: [u32; 16] = [
+    512, // 0: tree depth, 1 byte per pixel
+    512, // 1: tree depth, more bytes per pixel
+    280, // 2: deep-run threshold
+    30,  // 3: block iterations
+    5,   // 4: patience
+    2,   // 5: rounds
+    0,   // 6: second final when the runner-up is within this many per mille (0 = never)
+    0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+pub(crate) fn param(k: usize) -> u32 {
+    unsafe { (*std::ptr::addr_of!(PARAMS))[k] }
+}
+
+#[no_mangle]
+pub extern "C" fn set_param(k: u32, v: u32) {
+    unsafe { (*std::ptr::addr_of_mut!(PARAMS))[k as usize] = v }
+}
+
 #[no_mangle]
 pub extern "C" fn alloc(n: usize) -> *mut u8 {
     let mut v = Vec::<u8>::with_capacity(n);
@@ -113,6 +134,22 @@ fn plans(forms: &[png::Form], wu: usize, hu: usize, effort: u32) -> Vec<Plan> {
         }
     }
     out.sort_by(|a, b| a.bits.partial_cmp(&b.bits).unwrap());
+    if effort >= 3 {
+        // Refine the best plan strip by strip; keep it when the whole-stream estimate agrees.
+        let top = &out[0];
+        let f = &forms[top.form];
+        let stride = wu * f.bpp + 1;
+        let mut plan = top.plan.clone();
+        let rows = (effort as usize / 10).max(1);
+        filter::refine(&f.samples, wu, hu, f.bpp, &mut plan, rows, 2, 8, 16384, &mut est);
+        let raw = filter::apply(&f.samples, wu, hu, f.bpp, &plan);
+        est.parse(&raw, [f.bpp, stride], 8 + 8 * effort.min(4));
+        let bits = est::price(&est.syms, stride, hu, 16, None) + 8.0 * png::chunk_bytes(f) as f64;
+        dbg(4, (bits / 8.0) as u32, (top.bits / 8.0) as u32);
+        let id = 900 + top.form as u32;
+        let form = top.form;
+        out.insert(0, Plan { id, form, plan, bits });
+    }
     out
 }
 
@@ -124,17 +161,24 @@ pub extern "C" fn compress(ptr: *const u8, w: u32, h: u32, effort: u32) -> u32 {
     let ranked = plans(&forms, wu, hu, effort);
     // The optimal parse of the best one or two plans.
     let mut best: Option<Vec<u8>> = None;
-    let finals = if effort >= 100 { ranked.len() } else if effort >= 2 && ranked.len() > 1 && ranked[1].bits < ranked[0].bits * 1.01 { 2 } else { 1 };
+    let finals = if effort >= 100 {
+        ranked.len()
+    } else if ranked.len() > 1 && ranked[1].bits < ranked[0].bits * (1.0 + param(6) as f64 / 1000.0) {
+        2
+    } else {
+        1
+    };
+    unsafe { deflate::PATIENCE = param(4) };
     for c in ranked.iter().take(finals) {
         let f = &forms[c.form];
         let raw = filter::apply(&f.samples, wu, hu, f.bpp, &c.plan);
         let stride = wu * f.bpp + 1;
         let fin = Params {
-            mf: MfParams { depth: if f.bpp == 1 { 512 } else { 128 }, extra: [f.bpp, stride, 0], deep: 280, deep_insert: true },
+            mf: MfParams { depth: if f.bpp == 1 { param(0) } else { param(1) }, extra: [f.bpp, stride, 0], deep: param(2) as usize, deep_insert: true },
             global_iters: 1,
-            block_iters: 30,
+            block_iters: param(3),
             row: stride,
-            rounds: 2,
+            rounds: param(5),
         };
         let d = deflate::deflate(&raw, &fin);
         let z = png::zlib_wrap(&d, &raw);

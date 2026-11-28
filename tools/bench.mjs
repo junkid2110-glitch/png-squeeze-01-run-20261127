@@ -10,9 +10,11 @@ const kit = resolve(args[0]);
 let effort = 1;
 let quiet = false;
 const ids = [];
+const params = [];
 for (let i = 1; i < args.length; i++) {
   if (args[i] === '--effort') effort = Number(args[++i]);
   else if (args[i] === '--quiet') quiet = true;
+  else if (args[i] === '--param') params.push(args[++i].split('=').map(Number));
   else ids.push(args[i]);
 }
 const { decodePng } = await import(join(kit, 'program/scorer/checker/png.mjs'));
@@ -24,6 +26,7 @@ const ex = load((tag, a, b) => {
   if (!quiet) console.log(`    [${(now - last).toFixed(0).padStart(6)} ms] note ${tag} ${a} ${b}`);
   last = now;
 });
+for (const [k, v] of params) ex.set_param(k, v);
 let total = 0;
 let n = 0;
 const all = performance.now();

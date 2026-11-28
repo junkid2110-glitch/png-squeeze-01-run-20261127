@@ -680,6 +680,7 @@ pub fn deflate_blocks(d: &[u8], p: &Params) -> Vec<Vec<Sym>> {
                 }
                 std::mem::swap(&mut last, &mut cand);
             }
+            crate::dbg(13, bi as u32, (best / 8) as u32);
         }
         let tb = total_bits(&blocks);
         crate::dbg(31, unsafe { (RELAX / 1000) as u32 }, 0);

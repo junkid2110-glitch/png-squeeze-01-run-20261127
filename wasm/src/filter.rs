@@ -304,3 +304,55 @@ pub fn viterbi(cost: &[Vec<f64>], h: usize, switch: f64) -> Vec<u8> {
     }
     plan
 }
+
+/// Improve a plan strip by strip: each strip of `rows` rows tries every other filter, priced over a window of the
+/// stream around it (32 KiB of history before, `after` bytes after) with fixed symbol costs; the cheapest is kept.
+pub fn refine(samples: &[u8], w: usize, h: usize, bpp: usize, plan: &mut Vec<u8>, rows: usize, passes: usize, depth: u32, after: usize, est: &mut crate::est::Est) {
+    let stride = w * bpp;
+    let rowlen = stride + 1;
+    let zero = vec![0u8; stride];
+    let mut raw = apply(samples, w, h, bpp, plan);
+    let extra = [bpp, rowlen];
+    // filtered rows for every filter, cached
+    let mut alt: Vec<Vec<u8>> = (0..5u8).map(|t| apply(samples, w, h, bpp, &vec![t; h])).collect();
+    let _ = &mut alt;
+    let _ = &zero;
+    for _ in 0..passes {
+        est.parse(&raw, extra, 16);
+        let costs = crate::est::Costs::from_syms(&est.syms);
+        let mut changed = false;
+        let mut y0 = 0;
+        while y0 < h {
+            let y1 = (y0 + rows).min(h);
+            let ps = y0 * rowlen;
+            let pe = y1 * rowlen;
+            let ws = ps.saturating_sub(32768);
+            let we = (pe + after).min(raw.len());
+            let cur = plan[y0];
+            let mut best = est.window(&raw, ws, ps, we, extra, depth, &costs);
+            let mut bt = cur;
+            for t in 0..5u8 {
+                if t == cur {
+                    continue;
+                }
+                raw[ps..pe].copy_from_slice(&alt[t as usize][ps..pe]);
+                let c = est.window(&raw, ws, ps, we, extra, depth, &costs);
+                if c < best {
+                    best = c;
+                    bt = t;
+                }
+            }
+            raw[ps..pe].copy_from_slice(&alt[bt as usize][ps..pe]);
+            if bt != cur {
+                changed = true;
+                for y in y0..y1 {
+                    plan[y] = bt;
+                }
+            }
+            y0 = y1;
+        }
+        if !changed {
+            break;
+        }
+    }
+}
