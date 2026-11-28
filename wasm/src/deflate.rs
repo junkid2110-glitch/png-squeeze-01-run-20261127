@@ -149,6 +149,7 @@ pub static mut SPLIT_DP: u32 = 0;
 pub static mut NO_FIXED: u32 = 0;
 pub static mut SPLIT_GRAN: u32 = 1;
 pub static mut RLE_HUFF: u32 = 0;
+pub static mut HDR_DP: u32 = 1;
 pub static mut ZERO_PEN10: u32 = 10;
 pub static mut EXACT_TAIL: u32 = 0;
 
@@ -418,7 +419,7 @@ impl BitWriter {
 pub fn write_block(w: &mut BitWriter, syms: &[Sym], last: bool) {
     let (ll, dc) = counts(syms);
     let (mut lll, mut dl, _) = choose_lengths(&ll, &dc);
-    let hdr = huff::header(&lll, &dl);
+    let hdr = if unsafe { HDR_DP } != 0 { huff::header_best(&lll, &dl) } else { huff::header(&lll, &dl) };
     unsafe { HDR_BITS += hdr.bits; }
     let mut dyn_bits = 3 + hdr.bits;
     for s in 0..286 {

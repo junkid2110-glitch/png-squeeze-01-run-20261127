@@ -395,3 +395,116 @@ pub fn rle_friendly(counts: &[u32]) -> Vec<u32> {
     }
     c
 }
+
+/// The cheapest run-length tokenisation of `lens` under code-length-code costs `cl` (bits per symbol; extra bits
+/// included), by dynamic programming. Code 16 repeats the previous length 3 to 6 times, 17 writes 3 to 10 zeros, 18
+/// writes 11 to 138 zeros.
+fn tokens_dp(lens: &[u8], cl: &[u32; 19], out: &mut Vec<(u8, u8)>) {
+    let n = lens.len();
+    let inf = u32::MAX / 2;
+    let mut best = vec![inf; n + 1];
+    let mut from = vec![(0u8, 0u8, 0usize); n + 1];
+    best[0] = 0;
+    for i in 0..n {
+        if best[i] >= inf {
+            continue;
+        }
+        let b = best[i];
+        let v = lens[i];
+        // a single length
+        let c = b + cl[v as usize];
+        if c < best[i + 1] {
+            best[i + 1] = c;
+            from[i + 1] = (v, 0, i);
+        }
+        // run of v starting here
+        let mut run = 1;
+        while i + run < n && lens[i + run] == v && run < 138 {
+            run += 1;
+        }
+        if v == 0 {
+            for r in 3..=run.min(10) {
+                let c = b + cl[17] + 3;
+                if c < best[i + r] {
+                    best[i + r] = c;
+                    from[i + r] = (17, (r - 3) as u8, i);
+                }
+            }
+            for r in 11..=run.min(138) {
+                let c = b + cl[18] + 7;
+                if c < best[i + r] {
+                    best[i + r] = c;
+                    from[i + r] = (18, (r - 11) as u8, i);
+                }
+            }
+        } else if i > 0 && lens[i - 1] == v {
+            for r in 3..=run.min(6) {
+                let c = b + cl[16] + 2;
+                if c < best[i + r] {
+                    best[i + r] = c;
+                    from[i + r] = (16, (r - 3) as u8, i);
+                }
+            }
+        }
+        if v == 0 && i > 0 && lens[i - 1] == 0 {
+            for r in 3..=run.min(6) {
+                let c = b + cl[16] + 2;
+                if c < best[i + r] {
+                    best[i + r] = c;
+                    from[i + r] = (16, (r - 3) as u8, i);
+                }
+            }
+        }
+    }
+    out.clear();
+    let mut k = n;
+    while k > 0 {
+        let (s, x, p) = from[k];
+        out.push((s, x));
+        k = p;
+    }
+    out.reverse();
+}
+
+/// A header at least as small as `header`'s: its best greedy tokenisation, then exact tokenisations against the code
+/// length code each one implies, kept while they shrink.
+pub fn header_best(ll: &[u8], dl: &[u8]) -> Header {
+    let mut best = header(ll, dl);
+    let (hlit, hdist) = (best.hlit, best.hdist);
+    let mut all = Vec::with_capacity(hlit + hdist);
+    all.extend_from_slice(&ll[..hlit]);
+    all.extend_from_slice(&dl[..hdist]);
+    let mut tokens = Vec::new();
+    for _ in 0..4 {
+        let mut cost = [0u32; 19];
+        for s in 0..19 {
+            cost[s] = if best.cl_lens[s] == 0 { 9 } else { best.cl_lens[s] as u32 };
+        }
+        tokens_dp(&all, &cost, &mut tokens);
+        let mut freqs = [0u32; 19];
+        for &(s, _) in tokens.iter() {
+            freqs[s as usize] += 1;
+        }
+        let mut cl = [0u8; 19];
+        lengths(&freqs, 7, &mut cl);
+        let mut hclen = 19;
+        while hclen > 4 && cl[CL_ORDER[hclen - 1]] == 0 {
+            hclen -= 1;
+        }
+        let mut bits: u64 = 14 + 3 * hclen as u64;
+        for &(s, _) in tokens.iter() {
+            bits += cl[s as usize] as u64 + match s {
+                16 => 2,
+                17 => 3,
+                18 => 7,
+                _ => 0,
+            };
+        }
+        if bits < best.bits {
+            best = Header { hlit, hdist, hclen, tokens: tokens.clone(), cl_lens: cl, bits };
+        } else {
+            break;
+        }
+    }
+    best
+}
