@@ -40,10 +40,10 @@ static mut PARAMS: [u32; 32] = [
     128, // 12: ranking estimate chain depth
     720, // 13: ranking estimate strip rows (720 = one code for the image)
     0,   // 14: no fixed blocks (debug)
-    250, // 15: heavy image threshold, kB of estimate
+    1,   // 15: whole-stream passes before the first split
     1,   // 16: exact-length passes after each block's iterations
     0,   // 17: second final only for images lighter than this many kB of estimate
-    2,   // 18: extra plan sources
+    18,  // 18: extra plan sources
     1,   // 19: extra palette orders
     0,   // 20: palette forms for grey images too
     16,  // 21: row-cost chain depth
@@ -341,6 +341,11 @@ fn plans(forms: &[png::Form], wu: usize, hu: usize, effort: u32) -> Vec<Plan> {
             for lam in [150.0f64, 500.0, 1500.0, 5000.0] {
                 extra_plans.push(filter::viterbi(&per2, hu, lam));
             }
+            if param(18) & 32 != 0 {
+                for lam in [300.0f64, 1000.0, 3000.0] {
+                    extra_plans.push(filter::viterbi(&per2, hu, lam));
+                }
+            }
         }
         if param(22) & 2 != 0 {
             for sw in [0.0, 50.0, 200.0, 800.0] {
@@ -355,6 +360,11 @@ fn plans(forms: &[png::Form], wu: usize, hu: usize, effort: u32) -> Vec<Plan> {
             for base in bases {
                 let plan: Vec<u8> = (0..hu).map(|y| if same[y] { 2 } else { base[y] }).collect();
                 extra_plans.push(plan);
+            }
+        }
+        if param(18) & 16 != 0 && tier == 0 {
+            for lam in [300.0f64, 1000.0, 3000.0] {
+                extra_plans.push(filter::viterbi(&per, hu, lam));
             }
         }
         if param(18) & 8 != 0 {
@@ -504,7 +514,7 @@ pub extern "C" fn compress(ptr: *const u8, w: u32, h: u32, effort: u32) -> u32 {
         let stride = wu * f.bpp + 1;
         let fin = Params {
             mf: MfParams { depth: if fast { 128 } else if tier == 2 { param(29) } else if f.bpp == 1 { param(0) } else { param(1) }, extra: alt_dists(f.bpp, stride, param(7)), deep: param(2) as usize, deep_insert: true, alt_codes: param(7) & 8 != 0 },
-            global_iters: 1,
+            global_iters: param(15),
             block_iters: if fast { 12 } else { [param(3), param(3), param(30)][tier] },
             row: stride,
             rounds: if heavy { 1 } else if unsafe { HEAVY } < param(24) as f64 * 1000.0 { param(25).max(param(5)) } else { param(5) },

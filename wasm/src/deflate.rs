@@ -940,16 +940,20 @@ pub fn deflate_blocks(d: &[u8], p: &Params) -> Vec<Vec<Sym>> {
     let mut cost = Vec::new();
     let mut back = Vec::new();
     // Whole-stream passes, the first priced by a quick lazy parse's statistics.
+    let mut lazy_syms: Vec<Sym> = Vec::new();
     let mut model = {
         let mut e = crate::est::Est::new();
         e.parse(d, [p.mf.extra[0], p.mf.extra[1]], 16);
         let (ll, dc) = counts(&e.syms);
+        if p.global_iters == 0 {
+            lazy_syms = std::mem::take(&mut e.syms);
+        }
         Model::from_counts(&ll, &dc)
     };
     let mut syms: Vec<Sym> = Vec::new();
-    let mut best_syms: Vec<Sym> = Vec::new();
-    let mut best_bits = u64::MAX;
-    for _ in 0..p.global_iters.max(1) {
+    let mut best_syms: Vec<Sym> = lazy_syms;
+    let mut best_bits = if best_syms.is_empty() { u64::MAX } else { 0 };
+    for _ in 0..p.global_iters {
         syms.clear();
         parse(d, &m, 0, 0, n, &model, &mut cost, &mut back, &mut syms);
         let b = block_bits(&syms);
