@@ -203,7 +203,8 @@ fn alt_dists(bpp: usize, stride: usize, set: u32) -> [usize; 6] {
 fn forms_of(rgba: &[u8]) -> Vec<png::Form> {
     let a = png::analyse(rgba);
     let mut forms: Vec<png::Form> = Vec::new();
-    if let Some(cols) = &a.colours {
+    let grey_only = a.grey && param(20) == 0;
+    if let (Some(cols), false) = (&a.colours, grey_only) {
         forms.push(png::palette_form(rgba, cols, &luminance_order(cols), "pal-lum"));
         forms.push(png::palette_form(rgba, cols, &count_order(cols), "pal-count"));
         if param(19) & 1 != 0 {
