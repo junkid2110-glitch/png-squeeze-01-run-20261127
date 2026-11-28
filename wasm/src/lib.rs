@@ -124,15 +124,15 @@ pub extern "C" fn compress(ptr: *const u8, w: u32, h: u32, effort: u32) -> u32 {
     let ranked = plans(&forms, wu, hu, effort);
     // The optimal parse of the best one or two plans.
     let mut best: Option<Vec<u8>> = None;
-    let finals = if effort >= 100 { ranked.len() } else if ranked.len() > 1 && ranked[1].bits < ranked[0].bits * 1.01 { 2 } else { 1 };
+    let finals = if effort >= 100 { ranked.len() } else if effort >= 2 && ranked.len() > 1 && ranked[1].bits < ranked[0].bits * 1.01 { 2 } else { 1 };
     for c in ranked.iter().take(finals) {
         let f = &forms[c.form];
         let raw = filter::apply(&f.samples, wu, hu, f.bpp, &c.plan);
         let stride = wu * f.bpp + 1;
         let fin = Params {
-            mf: MfParams { depth: 48, extra: [f.bpp, stride, 0], deep: 516, deep_insert: true },
+            mf: MfParams { depth: if f.bpp == 1 { 512 } else { 128 }, extra: [f.bpp, stride, 0], deep: 280, deep_insert: true },
             global_iters: 1,
-            block_iters: 10,
+            block_iters: 30,
             row: stride,
             rounds: 2,
         };
@@ -155,6 +155,8 @@ pub extern "C" fn compress(ptr: *const u8, w: u32, h: u32, effort: u32) -> u32 {
 /// Test hook: raw deflate of a buffer with explicit settings (for local checks only).
 #[no_mangle]
 pub extern "C" fn deflate_raw(ptr: *const u8, n: u32, depth: u32, giters: u32, biters: u32, rounds: u32, stride: u32, bpp: u32, deep: u32) -> u32 {
+    unsafe { deflate::PATIENCE = giters / 10; }
+    let giters = giters % 10;
     let d = unsafe { std::slice::from_raw_parts(ptr, n as usize) };
     let p = Params {
         mf: MfParams { depth, extra: [bpp as usize, stride as usize, 0], deep: deep as usize, deep_insert: true },

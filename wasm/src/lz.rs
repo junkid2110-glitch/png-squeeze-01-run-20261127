@@ -209,6 +209,12 @@ pub fn find(d: &[u8], start: usize, end: usize, p: &MfParams) -> Matches {
         }
         let base = pairs.len();
         bt(&mut t, d, i, limit, p.depth, Some(&mut pairs));
+        // Keep at most 40 tree matches: the 8 shortest and the 32 longest.
+        if pairs.len() - base > 40 {
+            let cnt = pairs.len() - base;
+            pairs.copy_within(base + cnt - 32.., base + 8);
+            pairs.truncate(base + 40);
+        }
         // Extra 2D distances.
         for &ed in p.extra.iter() {
             if ed == 0 || ed > i || ed >= WSIZE {

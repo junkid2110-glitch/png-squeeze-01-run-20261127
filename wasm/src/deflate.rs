@@ -4,7 +4,7 @@
 // length-limited Huffman codes and the smallest run-length coded header.
 
 use crate::huff;
-use crate::lz::{self, Matches, F_EXACT, F_SPECIAL};
+use crate::lz::{self, Matches, F_EXACT};
 
 /// One deflate symbol: a literal (dist 0, litlen = byte) or a match (litlen = length 3..258, dist 1..32768).
 #[derive(Clone, Copy, Default)]
@@ -117,6 +117,9 @@ pub fn counts(syms: &[Sym]) -> ([u32; 286], [u32; 30]) {
     (ll, dc)
 }
 
+pub static mut RELAX: u64 = 0;
+pub static mut PATIENCE: u32 = 5;
+
 /// Relax a run of lengths at one distance: cost[j] = min(cost[j], dc + lens[j]), back[j] = base + (j << 16) where
 /// it improves. Written without branches so it vectorises.
 #[inline(always)]
@@ -153,29 +156,66 @@ pub fn parse(d: &[u8], m: &Matches, mstart: usize, s: usize, e: usize, model: &M
         }
         let a = m.offsets[i - mstart] as usize;
         let b = m.offsets[i - mstart + 1] as usize;
-        let mut prev = 2usize;
+        if a == b {
+            continue;
+        }
+        // Candidates (length, cost of the distance, distance): every length up to a candidate's own is valid at its
+        // distance, so each length takes the cheapest distance among the candidates at least that long.
+        let mut cand: [(usize, f32, usize); 48] = [(0, 0.0, 0); 48];
+        let mut nc = 0usize;
         for q in a..b {
             let p = m.pairs[q];
             let full = lz::plen(p);
             let dist = lz::pdist(p);
-            let dc = c + model.dist[dist_code(dist)];
             let len = full.min(rem);
             if p & F_EXACT != 0 && len == full {
-                let t = dc + model.len[len];
+                let t = c + model.dist[dist_code(dist)] + model.len[len];
                 if t < cost[k + len] {
                     cost[k + len] = t;
                     back[k + len] = lz::pack(len, dist);
                 }
                 continue;
             }
-            let lo = if p & (F_SPECIAL | F_EXACT) != 0 { 3 } else { prev + 1 };
-            if p & (F_SPECIAL | F_EXACT) == 0 {
-                prev = full;
+            if nc < 48 {
+                cand[nc] = (len, model.dist[dist_code(dist)], dist);
+                nc += 1;
             }
-            if lo > len {
-                continue;
+        }
+        if nc == 0 {
+            continue;
+        }
+        // sort by length, longest first (few entries: insertion sort)
+        for x in 1..nc {
+            let mut y = x;
+            while y > 0 && cand[y - 1].0 < cand[y].0 {
+                cand.swap(y - 1, y);
+                y -= 1;
             }
-            relax(&mut cost[k + lo..=k + len], &mut back[k + lo..=k + len], &model.len[lo..=len], dc, lz::pack(lo, dist));
+        }
+        let mut best_dc = f32::INFINITY;
+        let mut best_d = 0usize;
+        let mut x = 0usize;
+        let mut hi = cand[0].0;
+        while x < nc {
+            let l_here = cand[x].0;
+            // fold in every candidate of this length
+            while x < nc && cand[x].0 == l_here {
+                if cand[x].1 < best_dc || (cand[x].1 == best_dc && cand[x].2 < best_d) {
+                    best_dc = cand[x].1;
+                    best_d = cand[x].2;
+                }
+                x += 1;
+            }
+            let lo = if x < nc { cand[x].0 + 1 } else { 3 };
+            let lo = lo.max(3);
+            if lo <= hi {
+                unsafe { RELAX += (hi + 1 - lo) as u64; }
+                relax(&mut cost[k + lo..=k + hi], &mut back[k + lo..=k + hi], &model.len[lo..=hi], c + best_dc, lz::pack(lo, best_d));
+            }
+            hi = lo - 1;
+            if hi < 3 {
+                break;
+            }
         }
     }
     // Trace back.
@@ -414,7 +454,7 @@ fn split_rec(pf: &Prefix, a: usize, b: usize, whole: u64, cuts: &mut Vec<usize>,
     let mut rb = 0;
     // coarse search then refine
     let span = b - a;
-    let step = if span > 64 { span / 32 } else { 1 };
+    let step = if span > 4096 { span / 1024 } else { 1 };
     let mut c = a + 1;
     while c < b {
         let l = range_bits(pf, a, c);
@@ -634,7 +674,7 @@ pub fn deflate_blocks(d: &[u8], p: &Params) -> Vec<Vec<Sym>> {
                     misses = 0;
                 } else {
                     misses += 1;
-                    if misses > 2 {
+                    if misses > unsafe { PATIENCE } {
                         break;
                     }
                 }
@@ -642,6 +682,7 @@ pub fn deflate_blocks(d: &[u8], p: &Params) -> Vec<Vec<Sym>> {
             }
         }
         let tb = total_bits(&blocks);
+        crate::dbg(31, unsafe { (RELAX / 1000) as u32 }, 0);
         crate::dbg(11, tb as u32 / 8, blocks.len() as u32);
         if blocks_out.is_empty() || tb < total_bits(&blocks_out) {
             blocks_out = blocks;
